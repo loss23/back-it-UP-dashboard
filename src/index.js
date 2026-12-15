@@ -1,4 +1,4 @@
-// back-it-UP dashboard: agents report here and pick up a small, fixed set of commands.
+// SmartFox Den dashboard: agents report here and pick up a small, fixed set of commands.
 // There is deliberately no command to read files, restore, change what or where a PC backs up,
 // or run anything else, so a stolen dashboard account cannot be used to take over a computer.
 
@@ -508,7 +508,7 @@ async function settingsRoute(request, env) {
   }
   if (body.test) {
     try {
-      await notify({ ...(await getSettings(env)), ...values }, "Good", "back-it-UP dashboard: test alert", [["Result", "Alerts are working."]]);
+      await notify({ ...(await getSettings(env)), ...values }, "Good", "SmartFox Den dashboard: test alert", [["Result", "Alerts are working."]]);
     } catch (error) { throw new HttpError(502, "The test was not delivered: " + error.message); }
   }
   await env.DB.batch(Object.entries(values).map(([k, v]) =>

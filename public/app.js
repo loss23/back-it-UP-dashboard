@@ -99,7 +99,7 @@ function draw() {
   const all = data.devices, bad = all.filter((d) => ["failed", "overdue"].includes(d.health.key)).length;
   $("headline").textContent = !all.length ? "No computers connected yet" : bad ? `${bad} of ${plural(all.length, "computer")} need${bad === 1 ? "s" : ""} attention`
     : all.some((d) => d.health.key === "new") ? "No problems. Some computers are waiting for their first backup" : all.length === 1 ? "Your computer is protected" : `All ${all.length} computers are protected`;
-  document.title = (bad ? `(${bad}) ` : "") + "back-it-UP dashboard";
+  document.title = (bad ? `(${bad}) ` : "") + "SmartFox Den dashboard";
   if (filter !== "all" && !all.some((d) => matches(d, filter))) filter = "all";
   $("filters").replaceChildren(...Object.entries(groups).map(([key, label]) => [key, label, all.filter((d) => matches(d, key)).length])
     .filter(([key, , n]) => n || key === "all").map(([key, label, n]) => el("button", { "aria-pressed": String(filter === key), onclick: () => { filter = key; draw(); } }, `${label} ${n}`)));
@@ -109,7 +109,7 @@ function draw() {
   const worst = (list) => Math.min(...list.map((d) => order.indexOf(d.health.key)), 2); // clients with problems first
   const fleet = [...byClient].sort((a, b) => worst(a[1]) - worst(b[1]) || a[0].localeCompare(b[0])).map(([client, list]) => el("section", {}, el("h2", { class: "client" }, client),
     ...list.sort((a, b) => order.indexOf(a.health.key) - order.indexOf(b.health.key) || a.name.localeCompare(b.name)).map(row)));
-  if (!all.length) fleet.push(el("p", { class: "empty" }, data.me.organise ? "Press Add computers to make a code, then enter it in back-it-UP on each PC. They show up here within a minute." : "Computers show up here once an administrator connects them."));
+  if (!all.length) fleet.push(el("p", { class: "empty" }, data.me.organise ? "Press Add computers to make a code, then enter it in SmartFox Den on each PC. They show up here within a minute." : "Computers show up here once an administrator connects them."));
   else if (!shown.length) fleet.push(el("p", { class: "empty" }, "No computer matches that search."));
   $("fleet").replaceChildren(...fleet);
   $("clients").replaceChildren(...[...new Set(all.map((d) => d.client))].map((value) => el("option", { value })));
@@ -162,7 +162,7 @@ async function drawDevice() {
     el("dl", {}, ...[["Client", d.client], ["Seen", h.online ? "Online now" : ago(d.last_seen, data.now)], ["Last good backup", d.last_good ? when(d.last_good) : "None yet"],
       ["Backs up", (info.sources ?? []).join(", ") || "Not set up on the PC yet"], ["To", info.dest || "Not set up on the PC yet"],
       ["Free space there", info.free != null ? size(info.free) : "Unknown"], ["Left out", info.excludes ? plural(info.excludes, "pattern") : "Nothing extra"],
-      ["Runs as", info.admin ? "Administrator" : "Standard user, so other users' files are skipped"], ["System", d.os + ", back-it-UP " + d.version]]
+      ["Runs as", info.admin ? "Administrator" : "Standard user, so other users' files are skipped"], ["System", d.os + ", SmartFox Den " + d.version]]
       .flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])),
     manage ? el("h3", {}, "Manage") : null,
     manage ? el("div", { class: "stack" },

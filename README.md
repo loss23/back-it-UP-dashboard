@@ -1,6 +1,8 @@
-# back-it-UP dashboard
+# SmartFox Den dashboard
 
-A private website that shows every PC running back-it-UP and can start or stop backups from anywhere.
+Formerly back-it-UP. The site address, database and repo keep the old name so connected PCs carry on working.
+
+A private website that shows every PC running SmartFox Den and can start or stop backups from anywhere.
 It runs on Cloudflare: one Worker and one D1 database.
 
 ## Put it online
@@ -38,8 +40,8 @@ Protect the whole site, but add a Bypass rule for `/api/enroll` and `/api/sync`,
 
 ## Add PCs
 
-Press **Add computers** to make a code for a client. On each PC open back-it-UP, press **Dashboard...** and enter the
-address and code. To do it from a script: `"back-it-UP.exe" connect https://ADDRESS CODE`
+Press **Add computers** to make a code for a client. On each PC open SmartFox Den, press **Dashboard...** and enter the
+address and code. To do it from a script: `"SmartFox Den.exe" connect https://ADDRESS CODE`
 
 ## Put it on your phone
 
@@ -53,7 +55,7 @@ It cannot read files, see file names, restore, delete, run programs, or change w
 The PC enforces this list itself, whatever the website sends.
 
 PCs check in once a minute, and every 10 seconds during a backup. They can only be managed while someone is signed
-in to Windows and back-it-UP is open or in the tray. Daily backups report in either way.
+in to Windows and SmartFox Den is open or in the tray. Daily backups report in either way.
 
 ## Try it locally
 

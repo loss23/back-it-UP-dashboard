@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "back-it-UP by SmartFox Solutions",
-  "short_name": "back-it-UP",
-  "description": "See and manage every PC running back-it-UP.",
+  "name": "SmartFox Den",
+  "short_name": "SmartFox Den",
+  "description": "See and manage every PC running SmartFox Den.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
