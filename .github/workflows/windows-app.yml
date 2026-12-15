@@ -1,0 +1,21 @@
+name: Windows app
+on:
+  push:
+    branches: [windows-app]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Probe
+        shell: pwsh
+        run: |
+          [Environment]::OSVersion.VersionString; whoami /groups | Select-String 'S-1-16|S-1-5-32-544'
+          $r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{Volume='C:\'; Context='ClientAccessible'}
+          $r | Format-List; Get-CimInstance Win32_ShadowCopy | Select-Object ID, DeviceObject | Format-List
+          (Get-Command makensis -ErrorAction SilentlyContinue).Source; Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe'
