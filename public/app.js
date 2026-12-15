@@ -119,7 +119,7 @@ async function refresh() {
   clearTimeout(timer);
   try {
     data = await api("overview");
-    $("open-users").hidden = $("open-settings").hidden = !data.me.administer; $("open-add").hidden = !data.me.organise; $("open-me").replaceChildren(el("span", {}, data.me.name), el("em", {}, "Me"));
+    $("open-users").hidden = $("open-settings").hidden = !data.me.administer; $("open-add").hidden = !data.me.organise; $("open-users").textContent = data.asking ? `Accounts (${data.asking})` : "Accounts"; $("open-me").replaceChildren(el("span", {}, data.me.name), el("em", {}, "Me"));
     $("login").hidden = true; $("app").hidden = false; $("stale").textContent = "";
     if (!$("fleet").querySelector(":focus-visible")) draw(); // keep the place of someone using the keyboard
     else for (const d of data.devices) d.health = health(d);
@@ -246,7 +246,7 @@ function editUser(u) {
   $("user-email").disabled = Boolean(u); $("user-cancel").hidden = $("user-off-row").hidden = !u;
   if (u) { $("user-name").value = u.name; $("user-email").value = u.email; $("user-role").value = u.role; $("user-client").value = u.client; $("user-off").checked = Boolean(u.disabled); $("user-name").focus(); }
 }
-function showLink({ token, name }) { $("link-name").textContent = name; $("link-value").value = `${location.origin}/#invite=${token}`; $("user-link").hidden = false; }
+function showLink({ token, name }) { $("link-name").textContent = name; $("link-value").value = `${location.origin}/#invite=${token}`; $("user-link").hidden = false; $("link-value").focus(); drawUsers().catch(fail("users")); }
 async function drawUsers() {
   const { users, now } = await api("users");
   $("user-list").replaceChildren(el("div", { class: "list" }, ...users.map((u) => {
@@ -256,6 +256,7 @@ async function drawUsers() {
     } }, "Remove");
     const mine = u.email === data.me.email;
     return el("div", {}, el("span", {}, u.name, u.disabled ? el("span", { class: "overdue" }, " (off)") : "",
+      u.reset_asked && !u.disabled ? el("small", { class: "sub overdue" }, `Forgot their password, asked ${ago(u.reset_asked, now)}. Check it was really them, then send a reset link.`) : "",
       el("small", { class: "sub" }, `${u.email}. ${reach(u)}. ${u.ready ? u.last_login ? "Signed in " + ago(u.last_login, now) : "" : "Has not used the invite yet"}`)),
       el("span", {}, mine ? "You" : el("span", { class: "row" },
         u.disabled ? null : el("button", { onclick: async () => { try { showLink(await api(`users/${u.id}/link`, "POST")); } catch (error) { fail("users")(error); } } }, u.ready ? "Reset password" : "New link"),
@@ -286,20 +287,36 @@ async function showLogin() {
   for (const d of document.querySelectorAll("dialog[open]")) d.close();
   let setup = false;
   if (!invite) try { setup = (await (await fetch("/api/start")).json()).setup; } catch { /* the sign-in form will say what is wrong */ }
-  mode = invite ? "invite" : setup ? "setup" : "login";
-  const words = { login: ["SmartFox Solutions backup dashboard", "Password", "Sign in"], invite: ["Choose a password to finish your account.", "New password (12 characters or more)", "Save and sign in"],
-    setup: ["Make the first administrator. The setup key is the SETUP_KEY you set when putting this site online.", "Password (12 characters or more)", "Create account"] }[mode];
-  [$("login-text").textContent, $("password-label").textContent, $("login-go").textContent] = words;
-  for (const label of document.querySelectorAll("[data-for]")) { label.hidden = !label.dataset.for.split(" ").includes(mode); label.querySelector("input").required = !label.hidden; }
-  $("password").autocomplete = mode === "login" ? "current-password" : "new-password";
+  showForm(invite ? "invite" : setup ? "setup" : "login");
   $("app").hidden = $("offline").hidden = true; $("login").hidden = false; data = null;
-  document.querySelector("#login label:not([hidden]) input").focus();
+  firstField();
 }
+const firstField = () => document.querySelector("#login label:not([hidden]) input").focus();
+function showForm(next) {
+  mode = next;
+  $("login-done").hidden = true; $("login-go").hidden = false; $("password").value = "";
+  const words = { login: ["SmartFox Solutions backup dashboard", "Password", "Sign in"], invite: ["Choose a password to finish your account.", "New password (12 characters or more)", "Save and sign in"],
+    setup: ["Make the first administrator. The setup key is the SETUP_KEY you set when putting this site online.", "Password (12 characters or more)", "Create account"],
+    forgot: ["Enter your email. An administrator will check it was you and send you a link to choose a new password.", "", "Ask for a link"],
+    recover: ["Only for administrators. The setup key is the SETUP_KEY secret in Cloudflare. If you lost it, replace it there first.", "New password (12 characters or more)", "Save and sign in"] }[mode];
+  [$("login-text").textContent, $("password-label").textContent, $("login-go").textContent] = words;
+  for (const item of document.querySelectorAll("[data-for]")) { item.hidden = !item.dataset.for.split(" ").includes(mode); const input = item.querySelector("input"); if (input) input.required = !item.hidden; }
+  $("password").autocomplete = mode === "login" ? "current-password" : "new-password";
+  $("login").querySelector(".error").textContent = "";
+}
+for (const button of document.querySelectorAll("[data-to]")) button.onclick = () => { showForm(button.dataset.to); firstField(); };
 $("login-form").onsubmit = async (e) => {
   e.preventDefault();
   const error = $("login").querySelector(".error"), password = $("password").value; error.textContent = "";
   try {
-    if (mode === "invite") await api("invite", "POST", { token: invite, password });
+    if (mode === "forgot") {
+      await api("forgot", "POST", { email: $("email").value });
+      $("login-done").textContent = "Done. If that email has an account, the administrators can now see you asked. Watch for a link from them.";
+      $("login-done").hidden = false; $("login-go").hidden = true;
+      return;
+    }
+    if (mode === "recover") await api("recover", "POST", { key: $("setup-key").value, email: $("email").value, password });
+    else if (mode === "invite") await api("invite", "POST", { token: invite, password });
     else if (mode === "setup") await api("setup", "POST", { key: $("setup-key").value, name: $("setup-name").value, email: $("email").value, password });
     else await api("login", "POST", { email: $("email").value, password });
     invite = null; $("login-form").reset(); await refresh();

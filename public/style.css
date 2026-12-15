@@ -14,7 +14,8 @@ label{display:block;color:var(--dim)}label select,label input:not([type=checkbox
 #login,#offline{min-height:100vh;display:grid;place-items:center;padding:1rem}
 #login form{width:min(22rem,100%);display:grid;gap:.9rem}#login h1{font-size:2rem}#login p{margin:0;color:var(--dim)}#login .error{color:var(--bad)}
 header{display:flex;align-items:center;gap:.6rem;padding:.7rem 1.5rem;background:var(--panel);border-bottom:1px solid var(--edge)}
-.by{color:var(--dim)}.install{margin-left:auto}.install+nav{margin-left:auto}.install:not([hidden])+nav{margin-left:0}nav{display:flex;gap:.5rem}
+.by{color:var(--dim)}button.link{background:none;border:0;padding:.2rem 0;color:var(--fox-hot);text-align:left;white-space:normal;justify-self:start}button.link:hover{text-decoration:underline;background:none}#login #login-done{color:var(--good)}
+#login .install{margin:0}header .install{margin-left:auto}.install+nav{margin-left:auto}.install:not([hidden])+nav{margin-left:0}nav{display:flex;gap:.5rem}
 #app main{max-width:76rem;margin:0 auto;padding:2rem 1.5rem 4rem}
 #headline{font-size:clamp(1.6rem,3.5vw,2.4rem);line-height:1.2;margin-bottom:1.4rem}
 .tools{display:flex;flex-wrap:wrap;gap:.75rem;justify-content:space-between;margin-bottom:1.5rem}

@@ -217,14 +217,14 @@ async function startSession(request, env, userId) {
   const token = secretToken();
   await env.DB.batch([
     env.DB.prepare("INSERT INTO sessions (token_hash, user_id, expires) VALUES (?, ?, ?)").bind(await sha256(token), userId, now() + SESSION_SECONDS),
-    env.DB.prepare("UPDATE users SET last_login = ? WHERE id = ?").bind(now(), userId),
+    env.DB.prepare("UPDATE users SET last_login = ?, reset_asked = NULL WHERE id = ?").bind(now(), userId),
   ]);
   return json({ ok: true }, 200, { "Set-Cookie": cookie(request, token, SESSION_SECONDS) });
 }
 
 const needsSetup = async (env) => !(await env.DB.prepare("SELECT 1 FROM users LIMIT 1").first());
 
-/** The first administrator, made once with the SETUP_KEY secret. */
+/** The first administrator. Later the SETUP_KEY secret can only reset an administrator's password. */
 async function setup(request, env) {
   if (!(await needsSetup(env))) throw new HttpError(403, "The dashboard is already set up. Ask an administrator for an account.");
   if ((env.SETUP_KEY ?? "").length < 12) throw new HttpError(503, "Set the SETUP_KEY secret to at least 12 characters first. See the README.");
@@ -268,11 +268,51 @@ async function acceptInvite(request, env) {
     await noteGuess(env, who);
     throw new HttpError(403, "This link has expired or was already used. Ask an administrator for a new one.");
   }
-  await env.DB.batch([
-    env.DB.prepare("UPDATE users SET password = ? WHERE id = ?").bind(await hashPassword(password), row.user_id),
-    env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(row.user_id),
-  ]);
+  await setPassword(env, row.user_id, password);
   return startSession(request, env, row.user_id);
+}
+
+/** An administrator who forgot their password proves who they are with the SETUP_KEY secret. */
+async function recover(request, env) {
+  const who = "setup:" + caller(request);
+  await checkGuesses(env, who, 8);
+  await checkGuesses(env, "recover:all", 200);
+  const body = await readJson(request, 4096);
+  if ((env.SETUP_KEY ?? "").length < 12) throw new HttpError(503, "Set the SETUP_KEY secret in Cloudflare to at least 12 characters first. See the README.");
+  if (!(await sameSecret(String(body.key ?? ""), env.SETUP_KEY))) {
+    await Promise.all([noteGuess(env, who), noteGuess(env, "recover:all")]);
+    throw new HttpError(403, "That setup key is wrong. You can replace it in Cloudflare, under the site's Variables and Secrets.");
+  }
+  const password = newPassword(body.password);
+  const user = await env.DB.prepare("SELECT id, name FROM users WHERE email = ? AND role = 'admin' AND disabled = 0").bind(emailAddress(body.email)).first();
+  if (!user) throw new HttpError(404, "No working administrator account uses that email.");
+  await setPassword(env, user.id, password);
+  console.warn(JSON.stringify({ message: "administrator password reset with the setup key", user: user.id }));
+  return startSession(request, env, user.id);
+}
+
+/** Anyone else asks here, and an administrator sends them a link. The answer never says whether the account exists. */
+async function forgot(request, env, ctx) {
+  const who = "forgot:" + caller(request);
+  await checkGuesses(env, who, 5);
+  await noteGuess(env, who);
+  const email = emailAddress((await readJson(request, 4096)).email);
+  ctx.waitUntil(quietly((async () => {
+    // Asking again within an hour does not send the administrators another message.
+    const user = await env.DB.prepare(`UPDATE users SET reset_asked = ?1 WHERE email = ?2 AND disabled = 0 AND (reset_asked IS NULL OR reset_asked < ?1 - 3600)
+        RETURNING name, email`).bind(now(), email).first();
+    if (user) await notify(await getSettings(env), "Warning", "Someone forgot their dashboard password", [["Name", user.name], ["Email", user.email], ["To do", "If it was really them, open Accounts and press Reset password"]]);
+  })(), "password request"));
+  return json({ ok: true });
+}
+
+/** Also signs the account out everywhere and cancels any open invite or reset link. */
+async function setPassword(env, userId, password, keepSession = "") {
+  await env.DB.batch([
+    env.DB.prepare("UPDATE users SET password = ?, reset_asked = NULL WHERE id = ?").bind(await hashPassword(password), userId),
+    env.DB.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?").bind(userId, keepSession),
+    env.DB.prepare("DELETE FROM invites WHERE user_id = ?").bind(userId),
+  ]);
 }
 
 async function requirePerson(request, env) {
@@ -302,10 +342,7 @@ async function changePassword(request, env, user) {
     await noteGuess(env, who);
     throw new HttpError(403, "Your current password is wrong.");
   }
-  await env.DB.batch([
-    env.DB.prepare("UPDATE users SET password = ? WHERE id = ?").bind(await hashPassword(next), user.id),
-    env.DB.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?").bind(user.id, await sha256(sessionToken(request))),
-  ]);
+  await setPassword(env, user.id, next, await sha256(sessionToken(request)));
   return json({ ok: true });
 }
 
@@ -322,13 +359,14 @@ async function makeLink(env, userId) {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM invites WHERE user_id = ?").bind(userId),
     env.DB.prepare("INSERT INTO invites (token_hash, user_id, expires) VALUES (?, ?, ?)").bind(await sha256(token), userId, now() + 3 * DAY),
+    env.DB.prepare("UPDATE users SET reset_asked = NULL WHERE id = ?").bind(userId),
   ]);
   return token;
 }
 
 async function usersRoute(request, env, me, id, action) {
   if (request.method === "GET" && !id) {
-    const { results } = await env.DB.prepare(`SELECT id, email, name, role, client, disabled, last_login, password != '' AS ready
+    const { results } = await env.DB.prepare(`SELECT id, email, name, role, client, disabled, last_login, reset_asked, password != '' AS ready
         FROM users ORDER BY name COLLATE NOCASE`).all();
     return json({ now: now(), users: results });
   }
@@ -365,7 +403,7 @@ async function usersRoute(request, env, me, id, action) {
 
 async function overview(env, user) {
   const t = now();
-  const [settings, devices, recent] = await Promise.all([
+  const [settings, devices, recent, asking] = await Promise.all([
     getSettings(env),
     env.DB.prepare(`SELECT d.id, d.name, d.client, d.os, d.version, d.info, d.state, d.progress, d.created, d.last_seen,
         (SELECT MAX(finished) FROM jobs WHERE device_id = d.id AND status != 'failed') AS last_good,
@@ -375,9 +413,11 @@ async function overview(env, user) {
       FROM devices d WHERE ?2 = '' OR d.client = ?2 ORDER BY d.client COLLATE NOCASE, d.name COLLATE NOCASE`).bind(t - DAY, user.client).all(),
     env.DB.prepare(`SELECT device_id AS d, finished AS f, status AS s FROM jobs WHERE finished > ?1
       AND (?2 = '' OR device_id IN (SELECT id FROM devices WHERE client = ?2)) ORDER BY finished LIMIT 50000`).bind(t - 15 * DAY, user.client).all(),
+    may.administer(user) ? env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE reset_asked IS NOT NULL AND disabled = 0").first() : { n: 0 },
   ]);
   return json({
     me: { name: user.name, email: user.email, role: user.role, client: user.client, control: may.control(user), organise: may.organise(user), administer: may.administer(user) },
+    asking: asking.n,
     now: t, overdue_hours: Number(settings.overdue_hours), recent: recent.results,
     devices: devices.results.map((d) => ({ ...d, info: JSON.parse(d.info), last_job: d.last_job && JSON.parse(d.last_job) })),
   });
@@ -512,6 +552,8 @@ async function route(request, env, ctx) {
   if (request.method !== "GET" && request.headers.get("Origin") !== url.origin) throw new HttpError(403, "Wrong origin.");
   if (is("GET", "/api/start")) return json({ setup: await needsSetup(env) });
   if (is("POST", "/api/setup")) return setup(request, env);
+  if (is("POST", "/api/recover")) return recover(request, env);
+  if (is("POST", "/api/forgot")) return forgot(request, env, ctx);
   if (is("POST", "/api/login")) return login(request, env);
   if (is("POST", "/api/invite")) return acceptInvite(request, env);
   const user = await requirePerson(request, env);

@@ -22,12 +22,16 @@
     <img src="/fox.svg" alt="" width="72" height="72">
     <h1>back-it-UP</h1>
     <p id="login-text"></p>
-    <label data-for="setup">Setup key <input id="setup-key" type="password" autocomplete="off"></label>
+    <label data-for="setup recover">Setup key <input id="setup-key" type="password" autocomplete="off"></label>
     <label data-for="setup">Your name <input id="setup-name" autocomplete="name" maxlength="80"></label>
-    <label data-for="setup login">Email <input id="email" type="email" autocomplete="username"></label>
-    <label data-for="setup login invite"><span id="password-label">Password</span> <input id="password" type="password"></label>
+    <label data-for="setup login forgot recover">Email <input id="email" type="email" autocomplete="username"></label>
+    <label data-for="setup login invite recover"><span id="password-label">Password</span> <input id="password" type="password"></label>
     <button class="go" id="login-go"></button>
     <p class="error" role="alert"></p>
+    <p id="login-done" role="status" hidden></p>
+    <button type="button" class="link" data-to="forgot" data-for="login">Forgot password?</button>
+    <button type="button" class="link" data-to="recover" data-for="forgot">I am an administrator and have the setup key</button>
+    <button type="button" class="link" data-to="login" data-for="forgot recover">Back to sign in</button>
     <button type="button" class="install" hidden>Install app</button>
   </form>
 </main>

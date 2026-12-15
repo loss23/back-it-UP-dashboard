@@ -13,7 +13,7 @@ You need Node.js and a Cloudflare account. In this folder:
 4. `npx wrangler d1 migrations apply back-it-up --remote`
 5. `npx wrangler deploy`. It prints the dashboard's address.
 6. `npx wrangler secret put SETUP_KEY`. Make up a long key (12 characters or more).
-7. Open the dashboard and use that key to make the first administrator account. After that the key does nothing.
+7. Open the dashboard and use that key to make the first administrator account. Keep the key somewhere safe: after that it can only reset an administrator's password.
 
 If signing in fails with a "limit exceeded" error, the free Workers plan may be too small for password checking. The paid plan fixes it.
 
@@ -26,6 +26,10 @@ Administrators add people under **Accounts**. Each gets a one-time link to choos
 | Viewer | Look |
 | Technician | Also start and stop backups, change the daily time and how long old versions are kept, and add PCs |
 | Administrator | Also remove PCs, set alerts and manage accounts |
+
+**Forgot password?** on the sign-in page tells the administrators (under Accounts, and in your alerts chat) that
+someone needs a reset link. An administrator can also reset their own password there with the setup key. Lost the key
+too? Run `npx wrangler secret put SETUP_KEY` again, or replace it in Cloudflare.
 
 A viewer or technician can be limited to one client. They then see only that client's PCs and cannot add PCs.
 
