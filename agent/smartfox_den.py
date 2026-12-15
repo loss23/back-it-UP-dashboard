@@ -898,12 +898,16 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
 def powershell(script):
-    script = "$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\n" + script
+    """Runs Windows PowerShell and returns what it printed."""
+    script = ("$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\ntry {\n" + script
+              + "\n} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }")
     encoded = base64.b64encode(script.encode("utf-16-le")).decode()
     shell = os.path.join(system_folder(), "WindowsPowerShell", "v1.0", "powershell.exe")
+    # Module paths from whatever started us (PowerShell 7, say) would make it load the wrong modules.
+    clean = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
     done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True, creationflags=0x08000000)
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, errors="replace", env=clean, creationflags=0x08000000)
     if done.returncode:
         lines = [x for x in done.stderr.splitlines() if x.strip()]
         raise BackupError("Windows refused: " + (lines[0].strip()[:200] if lines else "no reason given"))
