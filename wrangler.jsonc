@@ -4,9 +4,9 @@
   "main": "src/index.js",
   "compatibility_date": "2026-12-01",
   "assets": { "directory": "./public", "run_worker_first": ["/api/*"] },
-  // After "npx wrangler d1 create back-it-up", paste the id it prints here.
+  // Deploying to another account? Run "npx wrangler d1 create back-it-up" and paste the id it prints here.
   "d1_databases": [
-    { "binding": "DB", "database_name": "back-it-up", "database_id": "PASTE-DATABASE-ID-HERE", "migrations_dir": "migrations" }
+    { "binding": "DB", "database_name": "back-it-up", "database_id": "e3659707-98eb-4c28-b300-5197def3ca83", "migrations_dir": "migrations" }
   ],
   "triggers": { "crons": ["*/15 * * * *"] },
   "observability": { "enabled": true, "traces": { "enabled": true } }
