@@ -41,6 +41,9 @@ import subprocess
 import sys
 import threading
 import time
+import types
+
+import den_update
 
 WINDOWS = os.name == "nt"
 MAC = sys.platform == "darwin"
@@ -51,14 +54,36 @@ CHUNK = 4 * 1024 * 1024
 SPARE_BYTES = 500 * 1024 * 1024       # always leave this much free on the destination
 MTIME_SLACK = 2.0                     # FAT/exFAT drives store times in 2-second steps
 APP = "SmartFox Den"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 COMPANY = "SmartFox Solutions"
 PLACE = "Decatur, Alabama"
 PHONE, EMAIL, SITE = "256-301-9993", "support@smartfox.us", "smartfox.us"
 LOGO = "logo.png"                 # put the company logo beside the app under this name
 TASK_NAME = "PC Backup"           # folder and task names predate the app name; keep them
 
-HOME_DIR = os.path.join(os.path.expanduser("~"), ".pcbackup")
+USER_DIR = os.path.join(os.path.expanduser("~"), ".pcbackup")
+
+
+def data_folder():
+    """Where an installed copy keeps its settings for the whole PC, or None for a copy run by hand."""
+    if not WINDOWS:
+        return None if getattr(sys, "frozen", False) else os.environ.get("DEN_TEST_DATA")
+    if not getattr(sys, "frozen", False):
+        return os.environ.get("DEN_TEST_DATA")     # only for tests; the built program ignores it
+    if not os.path.isfile(os.path.join(os.path.dirname(os.path.dirname(sys.executable)), "installed.txt")):
+        return None
+    import winreg                                  # not the environment, which any program can change
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders") as key:
+        return os.path.join(winreg.QueryValueEx(key, "Common AppData")[0], "SmartFox Den")
+
+
+DATA = data_folder()
+INSTALLED = bool(DATA)                # installed: a Windows service does the backups
+HOME_DIR = DATA or USER_DIR           # in an installed copy everyone can read this, administrators can write
+PRIVATE = os.path.join(DATA, "private") if DATA else USER_DIR      # administrators only
+INBOX = os.path.join(DATA or USER_DIR, "inbox")                    # anyone may drop a request here
+STATUS = os.path.join(HOME_DIR, "status.json")
 SETTINGS = os.path.join(HOME_DIR, "settings.json")
 LAST_RUN = os.path.join(HOME_DIR, "last_run.json")
 
@@ -171,9 +196,22 @@ def load_json(path):
 
 def save_json(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + ".new", "w", encoding="utf-8") as f:
+    temp = f"{path}.{os.getpid()}.{threading.get_ident()}.new"
+    with open(temp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
-    os.replace(path + ".new", path)
+    for tries in range(10):
+        try:
+            os.replace(temp, path)
+            return
+        except PermissionError:       # Windows: someone is reading it this very moment
+            if tries == 9:
+                with contextlib.suppress(OSError):
+                    os.remove(temp)
+                raise
+            time.sleep(0.05)
+
+
+LOCK_DIR = PRIVATE if INSTALLED and is_admin() else USER_DIR
 
 
 def lock_file(handle):
@@ -190,8 +228,8 @@ def lock_file(handle):
 @contextlib.contextmanager
 def single_run():
     """Only one backup or restore at a time. The OS drops the lock even after a crash."""
-    os.makedirs(HOME_DIR, exist_ok=True)
-    handle = open(os.path.join(HOME_DIR, "lock"), "a+")
+    os.makedirs(LOCK_DIR, exist_ok=True)
+    handle = open(os.path.join(LOCK_DIR, "lock"), "a+")
     try:
         for tries in range(5):        # engine_busy() may be holding it for an instant
             try:
@@ -208,8 +246,8 @@ def single_run():
 
 def engine_busy():
     """True while any copy of this program is backing up or restoring."""
-    os.makedirs(HOME_DIR, exist_ok=True)
-    with open(os.path.join(HOME_DIR, "lock"), "a+") as handle:
+    os.makedirs(LOCK_DIR, exist_ok=True)
+    with open(os.path.join(LOCK_DIR, "lock"), "a+") as handle:
         try:
             lock_file(handle)
         except OSError:
@@ -232,6 +270,107 @@ def stay_awake():
         set_state(ctypes.c_uint(0x80000000))
 
 
+# ---------------------------------------------------------------- files in use
+
+class Snapshots:
+    """Windows volume snapshots, so files that are open (Outlook, databases) are copied too."""
+    NOTE = os.path.join(PRIVATE, "snapshots.json")
+
+    def __init__(self, log):
+        self.log, self.made = log, {}
+
+    @staticmethod
+    def possible():
+        return WINDOWS and is_admin()
+
+    @classmethod
+    def forget_old(cls):
+        """Remove ones a crash or power cut left behind. Only ever our own."""
+        left = load_json(cls.NOTE).get("ids", [])
+        for name in left:
+            with contextlib.suppress(BackupError, OSError):
+                cls._remove(name)
+        if left:
+            save_json(cls.NOTE, {"ids": []})
+
+    @staticmethod
+    def _remove(name):
+        if re.fullmatch(r"\{[0-9A-Fa-f-]{36}\}", name):
+            powershell(f"Get-CimInstance Win32_ShadowCopy -Filter \"ID='{name}'\" | Remove-CimInstance")
+
+    def of(self, source):
+        """Where to read a source folder from, or None to read it directly."""
+        drive, rest = os.path.splitdrive(os.path.abspath(source))
+        if not self.possible() or not re.fullmatch(r"[A-Za-z]:", drive):
+            return None
+        drive = drive.upper()
+        if drive not in self.made:
+            self.made[drive] = None
+            try:
+                answer = json.loads(powershell(
+                    f"$r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create "
+                    f"-Arguments @{{Volume='{drive}\\'; Context='ClientAccessible'}}\n"
+                    "if ($r.ReturnValue -ne 0) { throw \"code $($r.ReturnValue)\" }\n"
+                    "Get-CimInstance Win32_ShadowCopy -Filter \"ID='$($r.ShadowID)'\" | "
+                    "Select-Object ID, DeviceObject | ConvertTo-Json -Compress"))
+                self.made[drive] = answer["ID"], answer["DeviceObject"] + "\\"
+                save_json(self.NOTE, {"ids": [m[0] for m in self.made.values() if m]})
+            except (BackupError, OSError, ValueError, KeyError) as exc:
+                self.log(f"Note: no snapshot of {drive} ({exc}), so files that are open there are skipped.")
+        made = self.made[drive]
+        return made and (made[1] + rest.strip("\\/"), made[1], drive + "\\")
+
+    def close(self):
+        for made in self.made.values():
+            if made:
+                with contextlib.suppress(BackupError, OSError):
+                    self._remove(made[0])
+        with contextlib.suppress(OSError):
+            if self.made:
+                save_json(self.NOTE, {"ids": []})
+
+
+# ---------------------------------------------------------------- unusual changes
+
+# Programs change files here all the time, so only people's own files are watched.
+if WINDOWS:
+    NOT_PERSONAL = re.compile(r"^.:\\(Windows|Program Files|Program Files \(x86\)|ProgramData)(\\|$)|\\AppData(\\|$)", re.I)
+else:
+    NOT_PERSONAL = re.compile(r"^/(usr|var|etc|opt|lib|boot|System|Library)(/|$)")
+
+
+class ChangeWatch:
+    """Spots what ransomware does: a large share of files rewritten, gone or renamed at once."""
+    FEW, SHARE, RENAMED = 200, 0.30, 50
+
+    def __init__(self):
+        self.known = self.changed = self.renamed = 0
+
+    def folder(self, path, old, found, present, same):
+        if NOT_PERSONAL.search(path):
+            return
+        names = {os.path.normcase(n): info for n, info in found.items()}
+        for key, item in old.items():
+            if item[1]:
+                continue
+            self.known += 1
+            if key not in present:
+                self.changed += 1
+                # report.docx gone and report.docx.locked in its place
+                self.renamed += any(n.startswith(key + ".") for n in names)
+            elif key in names and not same(item, names[key]):
+                self.changed += 1
+
+    def verdict(self):
+        if self.renamed >= self.RENAMED:
+            return (f"{self.renamed:,} files were replaced by renamed copies since the last backup, "
+                    "which is what ransomware does")
+        if self.changed >= self.FEW and self.changed >= self.known * self.SHARE:
+            return (f"{self.changed:,} of {self.known:,} personal files were changed or removed "
+                    "since the last backup")
+        return ""
+
+
 # ---------------------------------------------------------------- the engine
 
 class Job:
@@ -250,6 +389,14 @@ class Job:
         self.copied = self.unchanged = self.archived = 0
         self.links = self.online_only = self.errors = 0
         self.quiet = False            # the first pass only counts
+        self.aliases = []             # (snapshot folder, the real folder it shows)
+
+    def real(self, path):
+        """The path as the person knows it, also when it was read from a snapshot."""
+        for snapshot, folder in self.aliases:
+            if path.startswith(snapshot):
+                return folder + path[len(snapshot):]
+        return show(path)
 
     def log(self, text, screen=True):
         if self.logfile:
@@ -262,7 +409,7 @@ class Job:
             return
         self.errors += 1
         reason = getattr(exc, "strerror", None) or str(exc) or type(exc).__name__
-        self.log(f"SKIPPED {show(path)}: {reason}", screen=self.errors <= 20)
+        self.log(f"SKIPPED {self.real(path)}: {reason}", screen=self.errors <= 20)
         if self.errors == 20:
             self.log("(more skipped files - the rest are listed in the log file only)")
 
@@ -278,7 +425,7 @@ class Job:
 
     def excluded(self, entry):
         name = os.path.normcase(entry.name)
-        path = os.path.normcase(show(entry.path))
+        path = os.path.normcase(self.real(entry.path))
         for pattern in self.patterns:
             if fnmatch.fnmatchcase(path if os.sep in pattern else name, pattern):
                 return True
@@ -328,7 +475,7 @@ class Job:
                     if getattr(info, "st_file_attributes", 0) & 0x00441000:
                         if not self.quiet:
                             self.online_only += 1
-                            self.log(f"ONLINE-ONLY {show(entry.path)}", screen=False)
+                            self.log(f"ONLINE-ONLY {self.real(entry.path)}", screen=False)
                     else:
                         files[entry.name] = info
             yield rel, files, present
@@ -368,7 +515,7 @@ class Job:
                     if digest:
                         digest.update(block)
                     self.done_bytes += len(block)
-                    self.tick(show(src))
+                    self.tick(self.real(src))
                 if digest:
                     fout.flush()
                     os.fsync(fout.fileno())
@@ -396,6 +543,34 @@ class Job:
             raise BackupError("The destination disappeared. Was the drive unplugged?")
 
 
+HOLD = "hold.json"
+CALM_DAYS = 7                         # after "this was expected", wait this long before cleaning up
+
+
+def hold_history(root, why):
+    """Stop deleting old versions: after an attack they may be the only good ones."""
+    with contextlib.suppress(OSError):
+        save_json(os.path.join(root, HOLD), {"since": time.time(), "why": why, "cleared": None})
+
+
+def history_held(root):
+    hold = load_json(os.path.join(root, HOLD))
+    return bool(hold) and (not hold.get("cleared") or time.time() - hold["cleared"] < CALM_DAYS * 86400)
+
+
+def open_hold(root):
+    """The warning nobody has answered yet, or {}."""
+    hold = load_json(os.path.join(root, HOLD))
+    return {} if hold.get("cleared") else hold
+
+
+def clear_hold(root):
+    hold = open_hold(root)
+    if not hold:
+        raise BackupError("There is no warning to clear.")
+    save_json(os.path.join(root, HOLD), {**hold, "cleared": time.time()})
+
+
 class Backup(Job):
     def __init__(self, dest, sources=None, keep_days=30, dry_run=False, excludes=(), **kw):
         super().__init__(list(ALWAYS_SKIP) + list(excludes), **kw)
@@ -409,6 +584,8 @@ class Backup(Job):
         self.keep_days = keep_days
         self.dry_run = dry_run
         self.stamp = dt.datetime.now().strftime(STAMP)
+        self.alarm = ""               # set when the changes look like ransomware
+        self.snapshots = Snapshots(self.log)
         self.history = os.path.join(self.root, "history", self.stamp)
 
         self.sources, self.missing = [], []
@@ -429,8 +606,15 @@ class Backup(Job):
                 return self._run()
             try:
                 os.makedirs(os.path.join(self.root, "logs"), exist_ok=True)
+                marker = load_json(os.path.join(self.root, MARKER))
+                if INSTALLED and WINDOWS and not marker.get("closed") and not share_of(show(self.root)):
+                    # The service copies everyone's files, so only administrators may open the backup.
+                    # This also keeps ransomware run by an ordinary user away from it.
+                    code, _ = tool("icacls.exe", show(self.root), "/inheritance:r", "/grant:r",
+                                   f"{SYSTEM}:(OI)(CI)F", f"{ADMINS}:(OI)(CI)F", "/Q")
+                    marker["closed"] = not code
                 save_json(os.path.join(self.root, MARKER),
-                          {"computer": platform.node(), "version": 1})
+                          {**marker, "computer": platform.node(), "version": 1})
                 self.logfile = open(os.path.join(self.root, "logs", self.stamp + ".log"),
                                     "w", encoding="utf-8")
             except OSError as exc:
@@ -447,6 +631,7 @@ class Backup(Job):
                 self.log(f"FAILED: {exc}", screen=False)
                 raise
             finally:
+                self.snapshots.close()
                 with contextlib.suppress(OSError):
                     self.logfile.close()
                 self.logfile = None
@@ -455,7 +640,8 @@ class Backup(Job):
                 with contextlib.suppress(OSError):
                     save_json(LAST_RUN, {
                         "when": dt.datetime.now().isoformat(" ", "minutes"), "result": outcome,
-                        "copied": self.copied, "skipped": self.errors, "dest": show(self.root)})
+                        "copied": self.copied, "skipped": self.errors, "dest": show(self.root),
+                        "alarm": self.alarm})
 
     def _run(self):
         self.log("Backing up " + ", ".join(self.sources) + " to " + show(self.root))
@@ -472,17 +658,29 @@ class Backup(Job):
             self.log("Note: not running as administrator, so other users' files and some "
                      "system files will be skipped.")
 
+        tops = {}
+        for source in self.sources:
+            copy = None if self.dry_run else self.snapshots.of(source)
+            tops[source] = copy[0] if copy else long_path(source)
+            if copy and copy[1:] not in self.aliases:
+                self.aliases.append(copy[1:])
+        if self.aliases:
+            self.log("Using a snapshot, so files that are open are included.")
+
         self.log("Looking for new and changed files...")
         self.quiet = True
         files = changed = 0
+        watch = ChangeWatch()
         for source in self.sources:
-            top, mirror = long_path(source), os.path.join(self.latest, mirror_name(source))
-            for rel, found, _ in self.walk(top):
+            top, mirror = tops[source], os.path.join(self.latest, mirror_name(source))
+            for rel, found, present in self.walk(top):
                 try:
                     old = self.listing(os.path.join(mirror, rel))
                 except OSError:
                     old = {}
                 files += len(found)
+                if old and (rel or present):
+                    watch.folder(self.real(os.path.join(top, rel)), old, found, present, self.same)
                 for name, info in found.items():
                     if not self.same(old.get(os.path.normcase(name)), info):
                         changed += 1
@@ -496,14 +694,24 @@ class Backup(Job):
                  f"{human(free)} free.")
         short = self.total_bytes + SPARE_BYTES - free
         if short > 0:
+            self.alarm = watch.verdict()
+            if self.alarm and not self.dry_run:
+                hold_history(self.root, self.alarm)
+                raise BackupError(f"Unusual changes: {self.alarm}. There was no room for a new copy, "
+                                  "so the backup was left as it was.")
             raise BackupError(f"Not enough space: free up {human(short)} on the destination, "
                               "or exclude some folders. Nothing was changed.")
         if self.dry_run:
             self.log("Dry run: nothing was copied.")
             return 0
+        self.alarm = watch.verdict()
+        if self.alarm:
+            self.log(f"WARNING: unusual changes. {self.alarm}. Older versions are being kept until "
+                     "someone confirms this was expected.")
+            hold_history(self.root, self.alarm)
 
         for source in self.sources:
-            self._mirror(long_path(source), os.path.join(self.latest, mirror_name(source)),
+            self._mirror(tops[source], os.path.join(self.latest, mirror_name(source)),
                          mirror_name(source))
         self._prune()
         self._progress(1, 1, "Done")
@@ -590,6 +798,9 @@ class Backup(Job):
     def _prune(self):
         """Delete history older than keep_days. 0 keeps everything."""
         base = os.path.join(self.root, "history")
+        if history_held(self.root):
+            self.log("Older versions are not being cleaned up, because of the unusual changes.")
+            return
         if self.keep_days <= 0 or not os.path.isdir(base):
             return
         limit = dt.datetime.now() - dt.timedelta(days=self.keep_days)
@@ -689,11 +900,22 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 def powershell(script):
     script = "$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\n" + script
     encoded = base64.b64encode(script.encode("utf-16-le")).decode()
-    done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+    shell = os.path.join(system_folder(), "WindowsPowerShell", "v1.0", "powershell.exe")
+    done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, creationflags=0x08000000)
     if done.returncode:
-        raise BackupError("Windows refused the schedule change. Try again as administrator.")
+        lines = [x for x in done.stderr.splitlines() if x.strip()]
+        raise BackupError("Windows refused: " + (lines[0].strip()[:200] if lines else "no reason given"))
+    return done.stdout
+
+
+def system_folder():
+    """C:\\Windows\\System32, asked from Windows and not from the environment."""
+    import ctypes
+    buffer = ctypes.create_unicode_buffer(260)
+    ctypes.windll.kernel32.GetSystemDirectoryW(buffer, 260)
+    return buffer.value
 
 
 def add_task(name, trigger, *args):
@@ -717,7 +939,7 @@ def remove_task(name):
 
 def start_with_windows(on):
     """Start in the tray at sign-in. As administrator if that is how the app is running now."""
-    if not WINDOWS:
+    if INSTALLED or not WINDOWS:
         return
     import winreg
     if on and is_admin():             # first, so a refusal leaves the old arrangement in place
@@ -739,7 +961,7 @@ def follow_the_program():
 
     Returns a warning for the person, or "".
     """
-    if not (WINDOWS and getattr(sys, "frozen", False)):
+    if INSTALLED or not (WINDOWS and getattr(sys, "frozen", False)):
         return ""
     import winreg
     here, at_sign_in = subprocess.list2cmdline(self_command("--tray")), False
@@ -774,7 +996,7 @@ def schedule(when):
             raise BackupError("Give the time as HH:MM, for example 20:00.")
         if not load_json(SETTINGS).get("dest"):
             raise BackupError("Run or save a backup first, so the schedule knows what to do.")
-    if not WINDOWS:
+    if not WINDOWS and not INSTALLED:
         if when == "off":
             return "Run 'crontab -e' and delete the smartfox-den line."
         import shlex
@@ -782,20 +1004,23 @@ def schedule(when):
         line = " ".join(shlex.quote(a) for a in self_command("run")).replace("%", "\\%")
         return ("Run 'crontab -e' and add this line:\n"
                 f"{int(minute)} {int(hour)} * * * {line}")
-    if when == "off":
-        remove_task(TASK_NAME)
+    if INSTALLED:                     # the service watches the clock itself
+        save_json(SCHEDULE, {"time": when, "fired": time.time()})
     else:
-        add_task(TASK_NAME, f"-Daily -At '{when}'", "run")
-    save_json(SCHEDULE, {"time": when, "exe": self_command()[0]})
+        if when == "off":
+            remove_task(TASK_NAME)
+        else:
+            add_task(TASK_NAME, f"-Daily -At '{when}'", "run")
+        save_json(SCHEDULE, {"time": when, "exe": self_command()[0]})
     if when == "off":
         return "Daily backup turned off."
-    return (f"Daily backup set for {when}. If the PC is off then, it runs the next time "
-            "you are signed in.")
+    return (f"Daily backup set for {when}. If the PC is off then, it runs "
+            + ("when it is next on." if INSTALLED else "the next time you are signed in."))
 
 
 # ---------------------------------------------------------------- alerts
 
-ALERTS = os.path.join(HOME_DIR, "alerts.json")
+ALERTS = os.path.join(PRIVATE, "alerts.json")
 ALERT_DEFAULTS = {"popup": True, "on_skipped": False, "on_ok": False, "webhook": "", "to": "",
                   "server": "", "port": 587, "from": "", "user": "", "password": ""}
 SECRET = ("webhook", "password")      # anyone with the webhook link can post to the channel
@@ -812,7 +1037,8 @@ def dpapi(data, protect):
     source, result = Blob(len(data), ctypes.create_string_buffer(data, len(data))), Blob()
     crypt = ctypes.windll.crypt32
     call = crypt.CryptProtectData if protect else crypt.CryptUnprotectData
-    if not call(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
+    flags = 1 | (4 if INSTALLED else 0)       # 4: this PC, not this person; the folder keeps others out
+    if not call(ctypes.byref(source), None, None, None, None, flags, ctypes.byref(result)):
         raise OSError("Windows could not protect or read the saved password")
     try:
         return ctypes.string_at(result.data, result.size)
@@ -861,10 +1087,14 @@ def check_alerts(cfg):
 def alert_text(status, reason="", job=None):
     """(title, lines). File names stay out of it, because alerts leave this PC."""
     title = {"ok": "Backup finished", "skipped": "Backup finished, some files skipped",
-             "failed": "Backup FAILED", "test": "Test alert"}[status]
+             "failed": "Backup FAILED", "test": "Test alert",
+             "alarm": "WARNING: unusual changes to files"}[status]
     lines = ["Computer: " + platform.node(), "Time: " + dt.datetime.now().strftime("%Y-%m-%d %H:%M")]
     if reason:
         lines.append("Reason: " + reason)
+    if job and job.alarm:
+        lines += ["What: " + job.alarm, "To do: check the PC for ransomware. Older versions are being kept "
+                  "until someone says this was expected"]
     if job:
         lines += [f"Copied: {job.copied:,} files ({human(job.done_bytes)})", f"Skipped: {job.errors:,} files"]
         if job.online_only:
@@ -887,7 +1117,7 @@ def post_webhook(url, status, title, lines):
     if is_at("discord.com", "discordapp.com"):
         body = {"content": "\n".join([f"**{head}**", *lines]), "allowed_mentions": {"parse": []}}
     elif is_at("office.com", "logic.azure.com", "powerplatform.com", "powerautomate.com"):     # Teams
-        colour = {"failed": "Attention", "skipped": "Warning"}.get(status, "Good")
+        colour = {"failed": "Attention", "alarm": "Attention", "skipped": "Warning"}.get(status, "Good")
         facts = [dict(zip(("title", "value"), line.split(": ", 1))) for line in lines if ": " in line]
         body = {"type": "message", "attachments": [{
             "contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": None,
@@ -951,12 +1181,14 @@ def popup(title, text):
 
 
 def wanted(cfg, status):
-    return status in ("failed", "test") or bool(cfg.get("on_" + status))
+    return status in ("failed", "alarm", "test") or bool(cfg.get("on_" + status))
 
 
 def send_alerts(status, reason="", job=None, cfg=None, unattended=False):
     """Tell everyone who asked. Returns a list of problems; a broken alert never breaks a backup."""
     cfg = cfg or load_alerts()
+    if job and job.alarm and status != "failed":
+        status = "alarm"
     if not wanted(cfg, status):
         return []
     title, lines = alert_text(status, reason, job)
@@ -975,15 +1207,17 @@ def send_alerts(status, reason="", job=None, cfg=None, unattended=False):
     if status != "test":              # shown the next time the window opens
         with contextlib.suppress(OSError):
             save_json(LAST_RUN, {**load_json(LAST_RUN), "alert_problems": problems})
-    if unattended and cfg["popup"] and WINDOWS:
+    if unattended and cfg["popup"] and WINDOWS and not INSTALLED:
         popup(title, reason or (f"{job.copied:,} files copied, {job.errors:,} skipped." if job else ""))
     return problems
 
 
 # ---------------------------------------------------------------- dashboard
 
-DASHBOARD = os.path.join(HOME_DIR, "dashboard.json")
-OUTBOX = os.path.join(HOME_DIR, "outbox")
+DASHBOARD = os.path.join(PRIVATE, "dashboard.json")
+OUTBOX = os.path.join(PRIVATE, "outbox")
+SEEN = os.path.join(PRIVATE, "seen.json")
+UPDATE_NOTE = os.path.join(PRIVATE, "update.json")
 
 
 class Disconnected(Exception):
@@ -1058,12 +1292,18 @@ def disconnect_dashboard():
 
 def backup_info():
     """What the dashboard shows about this PC. Never file names."""
-    cfg, free = load_json(SETTINGS), None
-    with contextlib.suppress(OSError, TypeError):
-        free = shutil.disk_usage(cfg.get("dest")).free if cfg.get("dest") else None
+    cfg, free, hold = load_json(SETTINGS), None, {}
+    if INSTALLED:                     # the service noted these while the backup drive was connected
+        seen = load_json(SEEN)
+        free, hold = seen.get("free"), seen.get("hold") or {}
+    elif cfg.get("dest"):
+        with contextlib.suppress(OSError, TypeError):
+            free, hold = shutil.disk_usage(cfg["dest"]).free, open_hold(backup_root(cfg["dest"]))
     return {"sources": cfg.get("sources", []), "dest": cfg.get("dest", ""), "free": free,
             "keep_days": cfg.get("keep_days", 30), "excludes": len(cfg.get("exclude", [])),
-            "schedule": load_json(SCHEDULE).get("time", ""), "admin": is_admin()}
+            "schedule": load_json(SCHEDULE).get("time", ""), "admin": is_admin(), "service": INSTALLED,
+            "hold": {"since": round(hold["since"]), "why": hold.get("why", "")} if hold.get("since") else None,
+            "update_error": load_json(UPDATE_NOTE).get("error", "")}
 
 
 def queue_report(status, reason, job, seconds):
@@ -1074,7 +1314,8 @@ def queue_report(status, reason, job, seconds):
     name = str(uuid.uuid4())
     report = {"id": name, "ended": time.time(), "status": status, "reason": reason, "seconds": round(seconds)}
     if job:
-        report.update(copied=job.copied, bytes=job.done_bytes, skipped=job.errors, online_only=job.online_only)
+        report.update(copied=job.copied, bytes=job.done_bytes, skipped=job.errors, online_only=job.online_only,
+                      alarm=job.alarm)
     with contextlib.suppress(OSError):
         save_json(os.path.join(OUTBOX, name + ".json"), report)
 
@@ -1085,7 +1326,7 @@ class Reporter:
     can() lists the commands that make sense right now, and do(kind, args) carries one out and
     returns a short message. Anything else the server might send is ignored.
     """
-    KINDS = ("run", "stop", "schedule", "keep_days")
+    KINDS = ("run", "stop", "schedule", "keep_days", "update", "clear_alarm")
 
     def __init__(self, current, can, do, on_status=lambda text: None):
         self.current, self.can, self.do, self.on_status = current, can, do, on_status
@@ -1166,7 +1407,7 @@ def remote_schedule(args):
     when = args.get("time")
     if when != "off" and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(when)):
         raise BackupError("That is not a time.")
-    if not WINDOWS:
+    if not WINDOWS and not INSTALLED:
         raise BackupError("The daily time can only be changed from here on Windows.")
     return schedule(when)
 
@@ -1180,11 +1421,519 @@ def remote_keep_days(args):
     return "Kept for ever" if days == 0 else f"Kept for {days} days"
 
 
+# ---------------------------------------------------------------- network shares
+
+SHARE = os.path.join(PRIVATE, "share.json")
+
+
+def share_of(path):
+    """\\\\server\\share from a network path, or None."""
+    found = re.match(r"^\\\\[^\\/?.][^\\/]*\\[^\\/]+", path or "")
+    return found and found.group()
+
+
+def save_share(user, password):
+    save_json(SHARE, {"user": user, "password": base64.b64encode(
+        dpapi(password.encode(), True) if WINDOWS else password.encode()).decode() if password else ""})
+
+
+def load_share():
+    saved = load_json(SHARE)
+    try:
+        password = base64.b64decode(saved.get("password", ""))
+        password = (dpapi(password, False) if WINDOWS and password else password).decode()
+    except (OSError, ValueError):
+        password = ""
+    return saved.get("user", ""), password
+
+
+@contextlib.contextmanager
+def connected(dest, sign_in=None):
+    """Sign in to the network share for as long as it is needed. The service has no share of its own."""
+    share = WINDOWS and share_of(dest)
+    user, password = sign_in or load_share()
+    if not share or not user:
+        yield
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class Resource(ctypes.Structure):
+        _fields_ = [("scope", wintypes.DWORD), ("type", wintypes.DWORD), ("display", wintypes.DWORD),
+                    ("usage", wintypes.DWORD), ("local", wintypes.LPWSTR), ("remote", wintypes.LPWSTR),
+                    ("comment", wintypes.LPWSTR), ("provider", wintypes.LPWSTR)]
+
+    network = ctypes.windll.mpr
+    target = Resource(type=1, remote=share)
+    code = network.WNetAddConnection2W(ctypes.byref(target), password, user, 0)
+    if code == 1219:                  # already connected as someone else
+        network.WNetCancelConnection2W(share, 0, True)
+        code = network.WNetAddConnection2W(ctypes.byref(target), password, user, 0)
+    if code:
+        raise BackupError(f"Cannot sign in to {share}: {ctypes.FormatError(code).strip()}")
+    try:
+        yield
+    finally:
+        network.WNetCancelConnection2W(share, 0, True)
+
+
+def without_drive_letter(path):
+    """Z:\\Backups -> \\\\nas\\share\\Backups. The service cannot see a person's mapped drives."""
+    drive, rest = os.path.splitdrive(path)
+    if not WINDOWS or not re.fullmatch(r"[A-Za-z]:", drive):
+        return path
+    import ctypes
+    buffer, size = ctypes.create_unicode_buffer(1024), ctypes.c_ulong(1024)
+    if ctypes.windll.mpr.WNetGetConnectionW(drive, buffer, ctypes.byref(size)):
+        return path
+    return buffer.value + rest
+
+
+# ---------------------------------------------------------------- the Windows service
+
+SERVICE = "SmartFoxDen"
+
+
+def ask_service(request):
+    """Any person may ask for these two, and nothing else can be said this way."""
+    if request in ("run", "stop"):
+        with contextlib.suppress(FileExistsError):
+            os.close(os.open(os.path.join(INBOX, request), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+
+
+class Service:
+    """Does the backups for the whole PC, whether or not anyone is signed in."""
+
+    def __init__(self):
+        self.ending = threading.Event()
+        self.lock = threading.Lock()
+        self.thread = self.job = None
+        self.cancel = threading.Event()
+        self.lines, self.progress, self.run_number, self.note = [], (0, 0, ""), 0, None
+        self.link_status, self.written, self.updating = "", None, False
+
+    # -- doing backups
+
+    def busy(self):
+        return bool(self.thread and self.thread.is_alive())
+
+    def start(self):
+        with self.lock:
+            if self.busy():
+                raise BackupError("A backup is already running.")
+            if self.updating:
+                raise BackupError("An update is being installed.")
+            if not load_json(SETTINGS).get("dest"):
+                raise BackupError("No backup is set up on this PC yet.")
+            self.cancel.clear()
+            self.lines, self.progress = [], (0, 0, "Starting")
+            self.run_number += 1
+            self.thread = threading.Thread(target=self.backup, daemon=True)
+            self.thread.start()
+
+    def say(self, text):
+        if not text.startswith("SKIPPED"):      # everyone can read the status, so no file names
+            self.lines = (self.lines + [text])[-100:]
+
+    def backup(self):
+        started, status, reason, cfg = time.monotonic(), "failed", "", load_json(SETTINGS)
+        self.job = job = None
+        self.reporter.wake.set()
+        try:
+            with connected(cfg.get("dest")):
+                try:
+                    job = self.job = Backup(**engine_args(cfg), cancel=self.cancel, log=self.say, progress=self.tick)
+                    status = "skipped" if job.run() else "ok"
+                finally:
+                    self.look(cfg)
+        except Cancelled:
+            status = "cancelled"
+            self.say("Stopped. The next backup picks up where this one left off.")
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, BackupError) else f"Something went wrong: {exc}"
+            self.say("FAILED: " + reason)
+        if status == "failed" and (job is None or not load_json(LAST_RUN).get("result")):
+            with contextlib.suppress(OSError):
+                save_json(LAST_RUN, {"when": dt.datetime.now().isoformat(" ", "minutes"), "result": "failed"})
+        self.job = None
+        if status != "cancelled":
+            queue_report(status, reason, job, time.monotonic() - started)
+            cfg = load_alerts()
+            for problem in send_alerts(status, reason, job, cfg=cfg):
+                self.say("WARNING: " + problem)
+            shown = "alarm" if job and job.alarm and status != "failed" else status
+            if cfg["popup"] and wanted(cfg, shown):
+                title, _ = alert_text(shown)
+                text = reason or (job.alarm if job else "") or f"{job.copied:,} files copied, {job.errors:,} skipped."
+                self.note = {"id": str(time.time()), "title": title, "text": text[:250]}
+        self.reporter.wake.set()
+
+    def tick(self, done, total, text):
+        self.progress = done, total, text if not total else "Copying files"
+
+    def look(self, cfg):
+        """Remember what can only be seen while the backup drive is connected."""
+        with contextlib.suppress(OSError, BackupError):
+            save_json(SEEN, {"free": shutil.disk_usage(cfg["dest"]).free, "hold": open_hold(backup_root(cfg["dest"]))})
+
+    # -- requests
+
+    def can(self):
+        if self.updating:
+            return []
+        always = ["schedule", "keep_days", "clear_alarm"]
+        return always + (["stop"] if self.busy() else [] if engine_busy() else ["run", "update"])
+
+    def do(self, kind, args):
+        if kind == "run":
+            self.start()
+            return "Started"
+        if kind == "stop":
+            self.cancel.set()
+            return "Stopping"
+        if kind == "schedule":
+            return remote_schedule(args)
+        if kind == "keep_days":
+            return remote_keep_days(args)
+        if kind == "clear_alarm":
+            cfg = load_json(SETTINGS)
+            with connected(cfg.get("dest")):
+                clear_hold(backup_root(cfg.get("dest") or ""))
+                self.look(cfg)
+            return f"Cleared. Clean-up starts again in {CALM_DAYS} days"
+        if kind == "update":
+            version = args.get("version")
+            try:
+                if den_update.number(version) <= den_update.number(VERSION):
+                    return f"Already on version {VERSION}"
+            except den_update.UpdateError as exc:
+                raise BackupError(str(exc))
+            with self.lock:
+                if self.busy() or self.updating:
+                    raise BackupError("Busy. Try again in a few minutes.")
+                self.updating = True
+            threading.Thread(target=self.update, args=(version,), daemon=True).start()
+            return f"Installing version {version}"
+        raise BackupError("Unknown request.")
+
+    def update(self, version):
+        """Download, check the signature, then hand over to the setup program, which restarts this service."""
+        import urllib.request
+        folder = os.path.join(PRIVATE, "update")
+        try:
+            base = den_update.RELEASES.format(version=version)
+            shutil.rmtree(folder, ignore_errors=True)
+            os.makedirs(folder)
+            with urllib.request.urlopen(base + "update.json", timeout=30) as answer:
+                info = den_update.check(answer.read(10000).decode("utf-8"), version, VERSION)
+            target, digest, size = os.path.join(folder, info["file"]), hashlib.sha256(), 0
+            with urllib.request.urlopen(base + info["file"], timeout=60) as answer, open(target, "wb") as out:
+                while True:
+                    block = answer.read(256 * 1024)
+                    size += len(block)
+                    if not block or size > info["size"]:
+                        break
+                    digest.update(block)
+                    out.write(block)
+            if size != info["size"] or digest.hexdigest() != info["sha256"]:
+                raise BackupError("The download was damaged, so it was not installed.")
+            save_json(UPDATE_NOTE, {"to": version, "from": VERSION})
+            self.reporter.wake.set()
+            self.ending.wait(8)       # let the dashboard hear that it has begun
+            subprocess.Popen([target, "/S"], cwd=folder, creationflags=0x00000008 | 0x00000200, close_fds=True)
+            self.ending.wait(600)     # setup stops this service; if it has not by then, it failed
+            raise BackupError("The setup program did not finish.")
+        except Exception as exc:
+            if not self.ending.is_set():
+                save_json(UPDATE_NOTE, {"error": f"Update to {version} failed: {exc}"[:300]})
+        finally:
+            self.updating = False
+            self.reporter.wake.set()
+
+    def after_update(self):
+        note = load_json(UPDATE_NOTE)
+        if note.get("to"):
+            save_json(UPDATE_NOTE, {} if note["to"] == VERSION else {
+                "error": f"Update to {note['to']} did not start properly, so version {VERSION} was kept."})
+        shutil.rmtree(os.path.join(PRIVATE, "update"), ignore_errors=True)
+
+    # -- the clock and the status everyone can see
+
+    @staticmethod
+    def due(plan, now=None):
+        """True once per day at the chosen time, also when the PC was off at that moment."""
+        if not re.fullmatch(r"\d\d:\d\d", str(plan.get("time", ""))):
+            return False
+        now = now or dt.datetime.now()
+        hour, minute = map(int, plan["time"].split(":"))
+        last = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if last > now:
+            last -= dt.timedelta(days=1)
+        return plan.get("fired", 0) < last.timestamp()
+
+    def step(self):
+        with contextlib.suppress(OSError):
+            for name in os.listdir(INBOX):
+                path = os.path.join(INBOX, name)
+                with contextlib.suppress(OSError):
+                    os.remove(path) if not os.path.isdir(path) or os.path.islink(path) else os.rmdir(path)
+                if name in ("run", "stop"):
+                    with contextlib.suppress(BackupError):
+                        self.do(name, {})
+        plan = load_json(SCHEDULE)
+        if self.due(plan) and not self.busy() and not self.updating:
+            save_json(SCHEDULE, {**plan, "fired": time.time()})
+            with contextlib.suppress(BackupError):
+                self.start()
+        self.show()
+
+    def show(self):
+        done, total, text = self.progress
+        link = load_link() or {}
+        status = {"version": VERSION, "exe": self_command()[0], "state": "running" if self.busy() else "idle",
+                  "done": done, "total": total, "text": text, "lines": self.lines, "run": self.run_number,
+                  "note": self.note, "client": link.get("client", ""), "url": link.get("url", ""),
+                  "link_status": self.link_status, "hold": (load_json(SEEN).get("hold") or {}).get("why", "")}
+        now = time.monotonic()
+        if not self.written or status != self.written[0] or now - self.written[1] > 10:
+            with contextlib.suppress(OSError):
+                save_json(STATUS, {**status, "beat": time.time()})
+                self.written = status, now
+
+    def run(self):
+        os.makedirs(INBOX, exist_ok=True)
+        self.after_update()
+        if WINDOWS:
+            with contextlib.suppress(Exception):
+                Snapshots.forget_old()
+            remove_old_versions()
+        self.reporter = Reporter(lambda: self.job, self.can, self.do, lambda text: setattr(self, "link_status", text))
+        while not self.ending.wait(1):
+            try:
+                self.step()
+            except Exception as exc:  # one bad moment must not end the service
+                self.say(f"WARNING: {exc}")
+        self.cancel.set()
+        if self.thread:
+            self.thread.join(20)
+
+
+def remove_old_versions():
+    """Earlier versions stay until nothing uses them, such as a tray icon that is still running."""
+    here = os.path.dirname(sys.executable)
+    if not (INSTALLED and getattr(sys, "frozen", False)):
+        return
+    parent = os.path.dirname(here)
+    for name in os.listdir(parent):
+        path = os.path.join(parent, name)
+        if re.fullmatch(r"\d+\.\d+\.\d+(\.old)?", name) and os.path.normcase(path) != os.path.normcase(here):
+            with contextlib.suppress(OSError):     # renaming fails while a program in it is running
+                old = path if name.endswith(".old") else path + ".old"
+                os.rename(path, old)
+                shutil.rmtree(old, ignore_errors=True)
+
+
+def serve():
+    """Entry point when Windows starts the service."""
+    import ctypes
+    from ctypes import wintypes
+    api = ctypes.windll.advapi32
+
+    class State(ctypes.Structure):
+        _fields_ = [(n, wintypes.DWORD) for n in ("type", "state", "accepts", "exit", "specific", "check", "wait")]
+
+    main_type = ctypes.WINFUNCTYPE(None, wintypes.DWORD, ctypes.POINTER(wintypes.LPWSTR))
+    control_type = ctypes.WINFUNCTYPE(wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p)
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("name", wintypes.LPWSTR), ("main", main_type)]
+
+    api.RegisterServiceCtrlHandlerExW.restype = wintypes.HANDLE
+    api.RegisterServiceCtrlHandlerExW.argtypes = [wintypes.LPCWSTR, control_type, ctypes.c_void_p]
+    api.SetServiceStatus.argtypes = [wintypes.HANDLE, ctypes.POINTER(State)]
+    service, handle = Service(), [None]
+
+    def tell(state, wait=0, code=0):
+        api.SetServiceStatus(handle[0], ctypes.byref(State(0x10, state, 0x105 if state == 4 else 0, code, 0, 0, wait)))
+
+    def control(code, *_):
+        if code in (1, 5, 0x0F):      # stop, shutdown, preshutdown
+            tell(3, 30000)
+            service.ending.set()
+            service.cancel.set()
+        return 0
+
+    def main(*_):
+        handle[0] = api.RegisterServiceCtrlHandlerExW(SERVICE, on_control, None)
+        tell(4)
+        code = 0
+        try:
+            service.run()
+        except Exception:
+            import traceback
+            code = 1
+            with contextlib.suppress(OSError), open(os.path.join(PRIVATE, "service-error.log"), "w") as f:
+                traceback.print_exc(file=f)
+        tell(1, code=code)
+
+    on_control, on_main = control_type(control), main_type(main)
+    table = (Entry * 2)(Entry(SERVICE, on_main), Entry(None, main_type()))
+    return 0 if api.StartServiceCtrlDispatcherW(table) else 1
+
+
+# ---------------------------------------------------------------- installing
+
+SYSTEM, ADMINS, USERS = "*S-1-5-18", "*S-1-5-32-544", "*S-1-5-32-545"
+
+
+def tool(name, *args):
+    done = subprocess.run([os.path.join(system_folder(), name), *args], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                          creationflags=0x08000000)
+    return done.returncode, done.stdout
+
+
+def must(name, *args):
+    code, output = tool(name, *args)
+    if code:
+        raise BackupError(f"{name} {args[0]} failed ({code}): {output.strip()[:300]}")
+
+
+def service_state():
+    """1 stopped, 4 running, others in between, 0 not installed."""
+    code, output = tool("sc.exe", "query", SERVICE)
+    found = re.search(r"STATE\s*:\s*(\d)", output) or re.search(r":\s+(\d)\s+[A-Z_]{6,}\s*$", output, re.M)
+    return int(found[1]) if not code and found else 0
+
+
+def stop_service():
+    if service_state() in (0, 1):
+        return
+    tool("sc.exe", "stop", SERVICE)
+    for _ in range(60):
+        if service_state() == 1:
+            return
+        time.sleep(0.5)
+    raise BackupError("The old service did not stop.")
+
+
+def service_program():
+    import winreg
+    with contextlib.suppress(OSError), winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Services\{SERVICE}") as key:
+        return winreg.QueryValueEx(key, "ImagePath")[0]
+    return ""
+
+
+def private_folders():
+    """Program data folders can be made by anyone, so an existing one is only used if we own it."""
+    if os.path.lexists(DATA):
+        owner = powershell("$o = (Get-Acl -LiteralPath '" + DATA.replace("'", "''") + "').GetOwner("
+                           "[Security.Principal.SecurityIdentifier]).Value\n"
+                           "if ((Get-Item -LiteralPath '" + DATA.replace("'", "''") + "' -Force).LinkType) { 'link' } else { $o }").strip()
+        if owner not in ("S-1-5-18", "S-1-5-32-544"):
+            os.rename(DATA, f"{DATA}.not-ours-{int(time.time())}")
+    for folder in (DATA, PRIVATE, INBOX):
+        os.makedirs(folder, exist_ok=True)
+    full = [f"{SYSTEM}:(OI)(CI)F", f"{ADMINS}:(OI)(CI)F"]
+    must("icacls.exe", DATA, "/setowner", ADMINS, "/T", "/C", "/Q")
+    must("icacls.exe", DATA, "/inheritance:r", "/grant:r", *full, f"{USERS}:(OI)(CI)RX", "/Q")
+    must("icacls.exe", PRIVATE, "/inheritance:r", "/grant:r", *full, "/Q")
+    must("icacls.exe", INBOX, "/inheritance:r", "/grant:r", *full, f"{USERS}:(RX,WD)", "/Q")
+
+
+def bring_settings():
+    """Move the settings of a copy that was run by hand into the installed one."""
+    def old(name):
+        return os.path.join(USER_DIR, name)
+
+    if os.path.exists(SETTINGS) or not load_json(old("settings.json")).get("dest"):
+        return
+    save_json(SETTINGS, load_json(old("settings.json")))
+    for name, keys in (("alerts.json", SECRET), ("dashboard.json", ("token",))):
+        found = load_json(old(name))
+        for key in keys:
+            if found.get(key) and WINDOWS:
+                try:
+                    found[key] = base64.b64encode(dpapi(dpapi(base64.b64decode(found[key]), False), True)).decode()
+                except (OSError, ValueError):
+                    found[key] = ""
+        if found:
+            save_json(os.path.join(PRIVATE, name), found)
+    when = load_json(old("schedule.json")).get("time")
+    if when:
+        save_json(SCHEDULE, {"time": when, "fired": time.time()})
+    if os.path.exists(LAST_RUN) is False and load_json(old("last_run.json")):
+        save_json(LAST_RUN, load_json(old("last_run.json")))
+    for name in ("dashboard.json", "schedule.json"):   # or two copies would report as one PC
+        with contextlib.suppress(OSError):
+            os.remove(old(name))
+
+
+def install():
+    """Run by the setup program, as administrator. Leaves the previous version working if this one does not start."""
+    import winreg
+    if not (WINDOWS and INSTALLED and is_admin()):
+        raise BackupError("Use the setup program to install.")
+    private_folders()
+    with contextlib.suppress(BackupError, OSError):
+        bring_settings()
+    for name in (TASK_NAME, TRAY_TASK):
+        with contextlib.suppress(BackupError, OSError):
+            remove_task(name)
+    with contextlib.suppress(OSError), winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        for name in (APP, OLD_APP):
+            with contextlib.suppress(OSError):
+                winreg.DeleteValue(key, name)
+    before, program = service_program(), subprocess.list2cmdline(self_command("service"))
+    if not program.startswith('"'):
+        program = f'"{self_command()[0]}" service'
+    stop_service()
+    if before:
+        must("sc.exe", "config", SERVICE, "binPath=", program, "start=", "auto", "obj=", "LocalSystem")
+    else:
+        must("sc.exe", "create", SERVICE, "binPath=", program, "start=", "auto", "DisplayName=", APP)
+    tool("sc.exe", "description", SERVICE, f"Backs up this PC. By {COMPANY}.")
+    tool("sc.exe", "failure", SERVICE, "reset=", "86400", "actions=", "restart/60000/restart/60000/restart/300000")
+    try:
+        started = time.time()
+        must("sc.exe", "start", SERVICE)
+        for _ in range(60):
+            time.sleep(1)
+            status = load_json(STATUS)
+            if status.get("beat", 0) > started and status.get("version") == VERSION and service_state() == 4:
+                break
+        else:
+            raise BackupError("The service did not start.")
+    except BackupError:
+        with contextlib.suppress(BackupError):
+            stop_service()
+        if before and before != program:
+            tool("sc.exe", "config", SERVICE, "binPath=", before)
+            tool("sc.exe", "start", SERVICE)
+        elif not before:
+            tool("sc.exe", "delete", SERVICE)
+        raise
+    with winreg.CreateKey(winreg.HKEY_LOCAL_MACHINE, RUN_KEY) as key:
+        winreg.SetValueEx(key, APP, 0, winreg.REG_SZ, f'"{self_command()[0]}" --tray')
+
+
+def uninstall():
+    """Settings and, above all, backups stay."""
+    import winreg
+    if not (WINDOWS and INSTALLED and is_admin()):
+        raise BackupError("Use Windows Settings to uninstall.")
+    stop_service()
+    tool("sc.exe", "delete", SERVICE)
+    with contextlib.suppress(OSError), winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        winreg.DeleteValue(key, APP)
+
+
 # ---------------------------------------------------------------- tray
 
-WINDOW_LOCK = os.path.join(HOME_DIR, "window.lock")
-SHOW_REQUEST = os.path.join(HOME_DIR, "show-window")
-TRAY_HINT = os.path.join(HOME_DIR, "tray-hint-shown")
+WINDOW_LOCK = os.path.join(USER_DIR, "window.lock")
+SHOW_REQUEST = os.path.join(USER_DIR, "show-window")
+TRAY_HINT = os.path.join(USER_DIR, "tray-hint-shown")
 
 
 class OneWindow:
@@ -1194,7 +1943,7 @@ class OneWindow:
         self.handle = None
 
     def claim(self):
-        os.makedirs(HOME_DIR, exist_ok=True)
+        os.makedirs(USER_DIR, exist_ok=True)
         handle = open(WINDOW_LOCK, "a+")
         try:
             lock_file(handle)
@@ -1807,6 +2556,17 @@ def space_style(tk, ttk, win):
     return scale, title, body, mono
 
 
+class RestoreFrom:
+    """A restore that stays signed in to the network share while it runs."""
+
+    def __init__(self, source, to, hooks):
+        self.source, self.to, self.hooks = source, to, hooks
+
+    def run(self):
+        with connected(self.source) if INSTALLED else contextlib.nullcontext():
+            return Restore(self.source, self.to, **self.hooks).run()
+
+
 def gui(hidden=False):
     import queue
     import tkinter as tk
@@ -1826,6 +2586,7 @@ def gui(hidden=False):
     saved = load_json(SETTINGS)
     events, cancel, busy, worker = queue.Queue(), threading.Event(), [False], [None]
     current = [None]                  # the backup or restore that is running
+    locked = INSTALLED and not is_admin()      # settings for the whole PC are for administrators
 
     win = tk.Tk()
     win.withdraw()                    # shown once it is drawn, or never if it starts in the tray
@@ -1878,14 +2639,34 @@ def gui(hidden=False):
     exclude = tk.StringVar(value="; ".join(saved.get("exclude", [])))
     keep = tk.StringVar(value=str(saved.get("keep_days", 30)))
     verify = tk.BooleanVar(value=saved.get("verify", False))
-    at = tk.StringVar(value="20:00")
+    planned = load_json(SCHEDULE).get("time", "")
+    at = tk.StringVar(value=planned if re.fullmatch(r"\d\d:\d\d", planned) else "20:00")
     status = tk.StringVar()
 
     def label(row, text):
         ttk.Label(box, text=text, style="Dim.TLabel").grid(row=row, column=0, sticky="w", padx=(0, 16), pady=5)
 
     label(0, "Back up to")
-    ttk.Entry(box, textvariable=dest).grid(row=0, column=1, sticky="ew", pady=5)
+    where = ttk.Frame(box)
+    where.grid(row=0, column=1, sticky="ew", pady=5)
+    ttk.Entry(where, textvariable=dest).pack(fill="x")
+    # The service has no share password of its own, so it needs one to reach a NAS.
+    share_row = ttk.Frame(where)
+    known = load_share() if INSTALLED and not locked else ("", "")
+    share_user, share_password = tk.StringVar(value=known[0]), tk.StringVar(value=known[1])
+    ttk.Label(share_row, text="Share sign-in", style="Dim.TLabel").pack(side="left", padx=(0, 8))
+    ttk.Entry(share_row, textvariable=share_user, width=20).pack(side="left", fill="x", expand=True)
+    ttk.Label(share_row, text="Password", style="Dim.TLabel").pack(side="left", padx=8)
+    ttk.Entry(share_row, textvariable=share_password, width=16, show="\u2022").pack(side="left")
+
+    def share_fields(*_):
+        if INSTALLED and not locked and dest.get().strip().startswith("\\\\"):
+            share_row.pack(fill="x", pady=(8, 0))
+        else:
+            share_row.pack_forget()
+
+    dest.trace_add("write", share_fields)
+    share_fields()
     ttk.Button(box, text="Browse...", command=lambda: pick()).grid(row=0, column=2, padx=(8, 0))
 
     label(1, "What to back up")
@@ -1900,7 +2681,7 @@ def gui(hidden=False):
     def pick():
         chosen = filedialog.askdirectory(title="Where should the backup go?")
         if chosen:
-            dest.set(os.path.normpath(chosen))
+            dest.set(without_drive_letter(os.path.normpath(chosen)) if INSTALLED else os.path.normpath(chosen))
             wanted = default_sources(chosen)
             for path, var in ticks.items():
                 var.set(path in wanted)
@@ -1938,10 +2719,20 @@ def gui(hidden=False):
     start_btn.pack(side="left")
     restore_btn = ttk.Button(row6, text="Restore...", command=lambda: start_restore())
     restore_btn.pack(side="left", padx=8)
-    stop_btn = ttk.Button(row6, text="Stop", command=cancel.set, state="disabled")
+    stop_btn = ttk.Button(row6, text="Stop", command=lambda: stop(), state="disabled")
     stop_btn.pack(side="left")
     if WINDOWS and not is_admin():
-        ttk.Button(row6, text="Restart as administrator", command=lambda: elevate()).pack(side="right")
+        ttk.Button(row6, text="Change settings" if INSTALLED else "Restart as administrator", command=lambda: elevate()).pack(side="right")
+
+    if locked:
+        def lock_up(parent):
+            for item in parent.winfo_children():
+                if item is not row6:
+                    if item.winfo_class() != "TLabel":
+                        with contextlib.suppress(tk.TclError):
+                            item.configure(state="disabled")
+                    lock_up(item)
+        lock_up(box)
 
     log_frame = ttk.Frame(box)
     log_frame.grid(row=8, column=0, columnspan=3, sticky="nsew", pady=(4, 8))
@@ -2019,13 +2810,39 @@ def gui(hidden=False):
         if tray:
             tray.update_menu()
 
+    def stop():
+        if INSTALLED and not current[0]:
+            with contextlib.suppress(OSError):
+                ask_service("stop")
+        cancel.set()
+
+    def save_settings():
+        """Check them, then save. Returns them."""
+        cfg = collect()
+        if INSTALLED:
+            cfg["dest"] = without_drive_letter(cfg["dest"])
+            dest.set(cfg["dest"])
+            sign_in = share_user.get().strip(), share_password.get()
+            with connected(cfg["dest"], sign_in):
+                Backup(**engine_args(cfg))
+            if share_of(cfg["dest"]):
+                save_share(*sign_in)
+        else:
+            Backup(**engine_args(cfg))
+        save_json(SETTINGS, cfg)
+        return cfg
+
     def start_backup():
         if busy[0]:
             return
         try:
-            cfg = collect()
-            Backup(**engine_args(cfg))          # checks the settings before saving them
-            save_json(SETTINGS, cfg)
+            if locked and not saved.get("dest") and not load_json(SETTINGS).get("dest"):
+                raise BackupError("No backup is set up yet. Press Change settings first.")
+            cfg = None if locked else save_settings()
+            if INSTALLED:
+                ask_service("run")
+                flight.say("Backing up", "Asking the service to start")
+                return
         except (BackupError, OSError) as exc:
             show_window()
             messagebox.showerror(APP, str(exc))
@@ -2033,8 +2850,17 @@ def gui(hidden=False):
         launch(lambda hooks: Backup(**engine_args(cfg), **hooks))
 
     def start_restore():
+        if locked:                    # the backup holds everyone's files
+            elevate()
+            return
         source = dest.get().strip()
-        if not source or not os.path.isdir(os.path.join(backup_root(source), "latest")):
+        try:
+            with connected(source):
+                found = source and os.path.isdir(os.path.join(backup_root(source), "latest"))
+        except BackupError as exc:
+            messagebox.showerror(APP, str(exc))
+            return
+        if not found:
             source = filedialog.askdirectory(title="Which backup? Choose its PC-Backup-... folder")
             if not source:
                 return
@@ -2042,22 +2868,19 @@ def gui(hidden=False):
         if to and messagebox.askokcancel(
                 "Restore", f"Copy everything from the last backup into\n{os.path.normpath(to)}?\n\n"
                            "Files already there are left alone."):
-            launch(lambda hooks: Restore(source, os.path.normpath(to), **hooks),
-                   restoring=True)
+            launch(lambda hooks: RestoreFrom(source, os.path.normpath(to), hooks), restoring=True)
 
     def set_schedule(when):
         try:
             if when != "off":
-                cfg = collect()
-                Backup(**engine_args(cfg))
-                save_json(SETTINGS, cfg)
+                save_settings()
             write(schedule(when))
         except (BackupError, OSError) as exc:
             messagebox.showerror(APP, str(exc))
 
     def elevate():
         import ctypes
-        if busy[0]:
+        if busy[0] and (current[0] or not INSTALLED):
             messagebox.showinfo(APP, "Wait for the backup to finish, or stop it first.")
             return
         exe, *args = self_command()
@@ -2107,7 +2930,7 @@ def gui(hidden=False):
                 elif kind == "keep":
                     keep.set(data[0])
                 elif kind == "stop":
-                    cancel.set()
+                    stop()
                 elif kind == "quit":
                     if quit_app():
                         return
@@ -2138,7 +2961,9 @@ def gui(hidden=False):
                     tray_update(APP)
                     if tray:
                         tray.update_menu()
-                    if kind == "end" and win.state() == "withdrawn" and load_alerts()["popup"]:
+                    if INSTALLED and len(data) > 1 and data[1] == "service":
+                        continue      # its own messages and pop-up are shown already
+                    if kind == "end" and win.state() == "withdrawn" and not INSTALLED and load_alerts()["popup"]:
                         tray_says(data[0].replace(" See below.", f" Open {APP} to see which."))
                     if kind == "error":
                         write("FAILED: " + data[0])
@@ -2160,10 +2985,10 @@ def gui(hidden=False):
         win.destroy()
 
     def quit_app():
-        if load_link() and not messagebox.askokcancel(
+        if not INSTALLED and load_link() and not messagebox.askokcancel(
                 APP, "The dashboard cannot manage this PC until SmartFox Den is opened again. Quit?"):
             return False
-        if busy[0]:
+        if busy[0] and (current[0] or not INSTALLED):
             show_window()
             if not messagebox.askokcancel(APP, "A backup or restore is running. Stop it and quit?"):
                 return False
@@ -2203,7 +3028,69 @@ def gui(hidden=False):
         events.put(("keep", str(args["days"])))
         return answer
 
-    reporter = Reporter(lambda: current[0], can, do, lambda text: link_status.__setitem__(0, text))
+    if INSTALLED:                     # the service does the talking
+        reporter = types.SimpleNamespace(wake=threading.Event())
+    else:
+        reporter = Reporter(lambda: current[0], can, do, lambda text: link_status.__setitem__(0, text))
+
+    seen = {"run": None, "lines": 0, "running": False, "missing": 0}
+    note_file = os.path.join(USER_DIR, "note-shown.json")
+
+    def watch():
+        """Show what the service is doing."""
+        now = load_json(STATUS)
+        if time.time() - now.get("beat", 0) > 45:
+            seen["missing"] += 1
+            if seen["missing"] == 20:
+                write("WARNING: the SmartFox Den service is not running, so no backups are being made. "
+                      f"Restart the PC, or call {PHONE}.")
+            win.after(1000, watch)
+            return
+        seen["missing"] = 0
+        link_status[0] = now.get("link_status", "")
+        if now["exe"] != self_command()[0] and now["version"] != VERSION and os.path.isfile(now["exe"]) and not current[0]:
+            only.release()            # updated: carry on as the new version
+            subprocess.Popen([now["exe"], *(["--tray"] if win.state() == "withdrawn" else [])], close_fds=True)
+            leave()
+            return
+        running, lines = now["state"] == "running", now.get("lines", [])
+        if not current[0]:
+            if seen["run"] is None and not running:
+                seen["run"], seen["lines"] = now["run"], len(lines)      # old news
+            if now["run"] != seen["run"]:
+                seen["run"], seen["lines"] = now["run"], 0
+            if running and not seen["running"]:
+                busy[0] = True
+                start_btn.configure(state="disabled")
+                restore_btn.configure(state="disabled")
+                stop_btn.configure(state="normal")
+                flight.launch(False)
+                flight.say("Backing up", "Looking for files")
+                if tray:
+                    tray.update_menu()
+            for line in lines[seen["lines"]:]:
+                events.put(("log", line))
+            seen["lines"] = len(lines)
+            if running:
+                events.put(("progress", now["done"], now["total"], now["text"]))
+            elif seen["running"] or lines and lines[-1].startswith("FAILED") and busy[0]:
+                result = load_json(LAST_RUN).get("result", "")
+                if lines and lines[-1].startswith("Stopped"):
+                    events.put(("end", "Stopped", "service"))
+                elif result.startswith("failed"):
+                    events.put(("error", "", "service"))
+                else:
+                    events.put(("end", "Finished." if result == "ok" else
+                                "Finished, but some files were skipped.", "service"))
+            seen["running"] = running
+        note = now.get("note") or {}
+        if note and note["id"] != load_json(note_file).get("id"):
+            with contextlib.suppress(OSError):
+                save_json(note_file, {"id": note["id"]})
+            if time.time() - float(note["id"]) < 3 * 86400 and tray:
+                with contextlib.suppress(Exception):
+                    tray.notify(note["text"], f"{APP}: {note['title']}")
+        win.after(700, watch)
 
     last = load_json(LAST_RUN)
     flight.say(APP, f"Last backup: {last['when']} ({last.get('result')})"[:70]
@@ -2218,6 +3105,8 @@ def gui(hidden=False):
     threading.Thread(target=follow, daemon=True).start()
     win.protocol("WM_DELETE_WINDOW", close)
     poll()
+    if INSTALLED:
+        watch()
     if not (hidden and tray):
         show_window()
     win.mainloop()
@@ -2400,7 +3289,7 @@ def dashboard_window(tk, ttk, parent, scale, font, reporter, link_status):
                                                                 padx=(0, 16), pady=5)
             ttk.Entry(box, textvariable=value, width=48).grid(row=row, column=1, sticky="ew", pady=5)
         text(2, "Both come from \"Add computers\" in the dashboard.", "Dim.TLabel")
-        if WINDOWS:
+        if WINDOWS and not INSTALLED:
             ttk.Checkbutton(box, text="Start in the tray when I sign in to Windows, so it can be managed",
                             variable=startup).grid(row=3, column=0, columnspan=2, sticky="w", pady=(12, 4))
         text(4, allowed, "Dim.TLabel", 10)
@@ -2495,10 +3384,24 @@ def main():
     sub.add_parser("test-alert", help="send a test alert")
     p = sub.add_parser("schedule", help="back up every day")
     p.add_argument("time", help="HH:MM, or off")
+    for name in ("service", "install", "uninstall", "check"):
+        sub.add_parser(name, help="used by the setup program")
     parser.add_argument("--tray", action="store_true", help="start hidden in the tray")
     args = parser.parse_args()
     if not args.command:
         return gui(args.tray)
+    if args.command == "check":       # setup asks a new version whether it runs at all
+        return 0
+    if args.command == "service":
+        return serve()
+    if args.command in ("install", "uninstall"):
+        try:
+            install() if args.command == "install" else uninstall()
+            return 0
+        except (BackupError, OSError) as exc:
+            with contextlib.suppress(OSError), open(os.path.join(DATA or USER_DIR, "install-error.txt"), "w") as f:
+                f.write(str(exc))
+            return 1
 
     if sys.stdout:                    # file names the console cannot show must not stop a backup
         sys.stdout.reconfigure(errors="replace")

@@ -1,21 +1,40 @@
 name: Windows app
 on:
   push:
-    branches: [windows-app]
+    branches: [main, windows-app]
+    paths: ["agent/**", ".github/workflows/windows-app.yml"]
 permissions:
   contents: read
+defaults:
+  run: { working-directory: agent, shell: pwsh }
 jobs:
   test:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - name: Probe
-        shell: pwsh
+      - run: |
+          pip install --quiet pyinstaller==6.22.3 pystray==0.19.5 pillow cryptography
+          choco install nsis --no-progress --limit-output | Select-Object -Last 2
+      - name: Logic
         run: |
-          [Environment]::OSVersion.VersionString; whoami /groups | Select-String 'S-1-16|S-1-5-32-544'
-          $r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{Volume='C:\'; Context='ClientAccessible'}
-          $r | Format-List; Get-CimInstance Win32_ShadowCopy | Select-Object ID, DeviceObject | Format-List
-          (Get-Command makensis -ErrorAction SilentlyContinue).Source; Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe'
+          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
+          python tests/test_update.py; python tests/test_ransomware.py; python tests/test_service.py; python tests/test_snapshot_windows.py
+      - name: Setup program
+        run: |
+          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
+          pyinstaller --noconfirm --log-level WARN den.spec
+          $v = [regex]::Match((Get-Content smartfox_den.py -Raw), '(?m)^VERSION = "([\d.]+)"').Groups[1].Value
+          & 'C:\Program Files (x86)\NSIS\makensis.exe' /V2 "/DVERSION=$v" setup.nsi
+      - uses: actions/upload-artifact@v4
+        with: { name: setup, path: agent/SmartFox-Den-Setup-*.exe, if-no-files-found: error }
+      - name: Test builds, signed with a throwaway key
+        run: python tests/make_test_builds.py C:\builds
+      - name: Install, use, update, uninstall
+        env: { DEN_BUILDS: 'C:\builds' }
+        run: python tests/test_installed_windows.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: window, path: C:\builds\window.png, if-no-files-found: ignore }
