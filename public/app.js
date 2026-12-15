@@ -123,6 +123,8 @@ async function refresh() {
     $("login").hidden = true; $("app").hidden = false; $("stale").textContent = "";
     if (!$("fleet").querySelector(":focus-visible")) draw(); // keep the place of someone using the keyboard
     else for (const d of data.devices) d.health = health(d);
+    if (wantedPc) { const id = wantedPc; wantedPc = null; if (data.devices.some((d) => d.id === id) && !document.querySelector("dialog[open]")) openDevice(id); }
+    if (!pushChecked) { pushChecked = true; keepPush(); }
     if (openId && !$("device").contains(document.activeElement?.closest("input"))) await drawDevice();
     $("offline").hidden = true;
   } catch (error) {
@@ -213,7 +215,7 @@ $("open-settings").onclick = async () => {
   try {
     const s = await api("settings");
     $("webhook").value = ""; $("overdue").value = s.overdue_hours; $("alert-failed").checked = s.alert_failed; $("alert-overdue").checked = s.alert_overdue;
-    $("webhook-now").textContent = s.webhook_host ? `Now sending to ${s.webhook_host}. Leave empty to keep it.` : "No chat link yet, so nothing is sent.";
+    $("webhook-now").textContent = s.webhook_host ? `Now sending to ${s.webhook_host}. Leave empty to keep it.` : "No chat link yet.";
     $("settings").querySelector(".error").textContent = ""; $("settings").showModal();
   } catch (error) { $("stale").textContent = error.message; }
 };
@@ -225,13 +227,13 @@ $("settings-form").onsubmit = async (e) => {
 };
 for (const button of document.querySelectorAll("dialog .close")) button.onclick = () => button.closest("dialog").close();
 $("search").oninput = () => data && draw();
-$("sign-out").onclick = async () => { await api("logout", "POST").catch(() => {}); showLogin(); };
+$("sign-out").onclick = async () => { await stopPush().catch(() => {}); pushChecked = false; await api("logout", "POST").catch(() => {}); showLogin(); };
 
 const roles = { admin: "Administrator", tech: "Technician", viewer: "Viewer" };
 const reach = (u) => roles[u.role] + (u.client ? `, only ${u.client}` : ", every client");
 $("open-me").onclick = () => {
   $("me-name").textContent = data.me.name; $("me-role").textContent = `${data.me.email}. ${reach(data.me)}.`;
-  $("password-form").reset(); $("me").querySelector(".error").textContent = ""; $("me").showModal();
+  $("password-form").reset(); $("me").querySelector(".error").textContent = ""; $("push-said").textContent = ""; $("me").showModal(); paintPush();
 };
 $("password-form").onsubmit = async (e) => {
   e.preventDefault();
@@ -280,6 +282,7 @@ $("copy-link").onclick = async () => {
 };
 
 // The invite is after the # so it never reaches a server log, and it leaves the address bar at once.
+let wantedPc = /^#pc=([\w-]+)$/.exec(location.hash)?.[1] ?? null, pushChecked = false;
 let invite = /^#invite=([\w-]+)$/.exec(location.hash)?.[1], mode = "login";
 if (location.hash) history.replaceState(null, "", location.pathname);
 async function showLogin() {
@@ -324,6 +327,56 @@ $("login-form").onsubmit = async (e) => {
 };
 $("retry").onclick = refresh;
 addEventListener("online", () => { if (!$("offline").hidden || !$("app").hidden) refresh(); });
+
+// ---------------------------------------------------------------- notifications
+
+const canPush = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+const ready = () => Promise.race([navigator.serviceWorker.ready, new Promise((_, no) => setTimeout(() => no(new Error("The app is still loading. Try again in a moment.")), 5000))]);
+const subscription = async () => canPush() ? (await ready()).pushManager.getSubscription() : null;
+const bytes = (s) => Uint8Array.from(atob(s.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
+
+async function startPush() {
+  if (await Notification.requestPermission() !== "granted") throw new Error("Notifications are blocked. Allow them for this app in your phone or browser settings, then try again.");
+  const { key } = await api("push"), { pushManager } = await ready();
+  const made = await pushManager.getSubscription() ?? await pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: bytes(key) });
+  await api("push", "POST", made.toJSON());
+}
+async function stopPush() {
+  const made = await subscription();
+  if (!made) return;
+  await api("push", "DELETE", { endpoint: made.endpoint }).catch(() => {});
+  await made.unsubscribe();
+}
+/** Once per visit: tie this device to whoever is signed in, or offer to turn notifications on. */
+async function keepPush() {
+  try {
+    const made = await subscription();
+    if (made && Notification.permission === "granted") await api("push", "POST", made.toJSON());
+    let later = false;
+    try { later = localStorage.getItem("no-push") === "1"; } catch { /* private browsing */ }
+    $("ask-push").hidden = Boolean(made) || later || !canPush() || Notification.permission !== "default";
+  } catch { /* tried again next time */ }
+}
+async function paintPush() {
+  const made = await subscription().catch(() => null), blocked = canPush() && Notification.permission === "denied", on = Boolean(made) && !blocked;
+  $("push-text").textContent = !canPush() ? (iPhone && !installed() ? "On an iPhone, add this to your home screen first (Share, then Add to Home Screen). Then open it from there and turn them on here." : "This browser cannot show notifications.")
+    : blocked ? "Blocked. Allow notifications for this app in your phone or browser settings." : on ? "On. You hear when a backup fails or a computer is overdue." : "Off. Turn them on to hear when a backup fails or a computer is overdue.";
+  $("push-buttons").hidden = !canPush() || blocked; $("push-on").hidden = on; $("push-off").hidden = $("push-test").hidden = !on;
+}
+async function pushButton(button, work, said) {
+  button.disabled = true; $("push-said").textContent = ""; $("push-said").className = "ok";
+  try { await work(); $("push-said").textContent = said; } catch (error) { $("push-said").className = "failed"; $("push-said").textContent = error.message; }
+  button.disabled = false; $("ask-push").hidden = true; await paintPush();
+}
+$("push-on").onclick = (e) => pushButton(e.target, startPush, "Notifications are on.");
+$("push-off").onclick = (e) => pushButton(e.target, stopPush, "Notifications are off on this device.");
+$("push-test").onclick = (e) => pushButton(e.target, () => api("push/test", "POST", {}), "Sent. It should appear in a few seconds.");
+$("ask-push-on").onclick = async () => {
+  try { await startPush(); } catch (error) { $("stale").textContent = error.message; }
+  $("ask-push").hidden = true;
+};
+$("ask-push-off").onclick = () => { $("ask-push").hidden = true; try { localStorage.setItem("no-push", "1"); } catch { /* asked again next visit */ } };
+navigator.serviceWorker?.addEventListener("message", (e) => { if (e.data?.pc) { wantedPc = e.data.pc; if (!$("app").hidden) refresh(); } });
 
 // ---------------------------------------------------------------- saved to a phone or computer like an app
 

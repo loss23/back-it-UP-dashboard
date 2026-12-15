@@ -48,6 +48,10 @@ address and code. To do it from a script: `"SmartFox Den.exe" connect https://AD
 Open the dashboard in your phone's browser and press **Install app**. On iPhone it shows the steps (Share, then
 Add to Home Screen). It opens full screen like any app. Nothing about your PCs is saved on the phone.
 
+For notifications, open it and press **Turn on**, or go to **Me**. Each person turns them on for their own phone, and
+hears only about the clients their account can see. On iPhone, add it to the home screen first. The keys for sending
+are made automatically, so there is nothing to set up.
+
 ## What the dashboard can do to a PC
 
 Start or stop a backup, change the daily time, and change how long old versions are kept (at least 7 days).

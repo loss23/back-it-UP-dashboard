@@ -60,6 +60,7 @@
   <main>
     <h1 id="headline"></h1>
     <p id="stale" class="error" role="status"></p>
+    <div id="ask-push" hidden><p>Get a notification here when a backup fails or a computer is overdue.</p><button class="go" id="ask-push-on">Turn on</button><button id="ask-push-off">Not now</button></div>
     <div class="tools">
       <div id="filters" role="group" aria-label="Show"></div>
       <input id="search" type="search" placeholder="Find a computer or client" aria-label="Find a computer or client">
@@ -102,6 +103,7 @@
 <dialog id="settings"><div class="body">
   <h2>Alerts</h2>
   <form id="settings-form">
+    <p class="dim">These go to the chat link below, and to everyone who turned on notifications on their phone.</p>
     <label>Chat link <input id="webhook" type="url" autocomplete="off" placeholder="Teams, Slack or Discord webhook link"></label>
     <p class="dim" id="webhook-now"></p>
     <label class="tick"><input type="checkbox" id="alert-failed"> Tell me when a backup fails</label>
@@ -115,6 +117,10 @@
 <dialog id="me"><div class="body">
   <h2 id="me-name"></h2>
   <p class="dim" id="me-role"></p>
+  <h3>Notifications on this device</h3>
+  <p class="dim" id="push-text"></p>
+  <div class="row" id="push-buttons"><button id="push-on" class="go">Turn on notifications</button><button id="push-test">Send a test</button><button id="push-off">Turn off</button></div>
+  <p id="push-said" role="status"></p>
   <h3>Change password</h3>
   <form id="password-form">
     <label>Current password <input id="old-password" type="password" autocomplete="current-password" required></label>

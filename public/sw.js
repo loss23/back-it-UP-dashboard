@@ -9,6 +9,22 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key)))).then(() => self.clients.claim()));
 });
+self.addEventListener("push", (event) => {
+  let m = {};
+  try { m = event.data.json(); } catch { /* show the plain title */ }
+  event.waitUntil(self.registration.showNotification(m.title || "SmartFox Den", {
+    body: m.body || "", icon: "/icons/app-192.png", badge: "/icons/badge-96.png", tag: m.tag, renotify: Boolean(m.tag), data: { pc: m.pc },
+  }));
+});
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const pc = event.notification.data?.pc;
+  event.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(async (pages) => {
+    if (!pages.length) return self.clients.openWindow(pc ? "/#pc=" + pc : "/");
+    if (pc) pages[0].postMessage({ pc });
+    return pages[0].focus();
+  }));
+});
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== "GET" || url.origin !== location.origin || !SHELL.includes(url.pathname)) return;

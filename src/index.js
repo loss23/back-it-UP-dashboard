@@ -2,6 +2,8 @@
 // There is deliberately no command to read files, restore, change what or where a PC backs up,
 // or run anything else, so a stolen dashboard account cannot be used to take over a computer.
 
+import { fromUrl64, isPushService, sendPush, senderKeys } from "./push.js";
+
 const MIN = 60, HOUR = 3600, DAY = 86400;
 const SESSION_SECONDS = 12 * HOUR;
 const KINDS = ["run", "stop", "schedule", "keep_days"];
@@ -97,6 +99,38 @@ async function notify(settings, level, title, facts) {
   if (!response.ok) throw new Error(`the chat link answered ${response.status}`);
 }
 
+/** The phones that should hear about a client's PC. An account tied to one client never hears about another. */
+async function phonesFor(env, client, adminsOnly = false) {
+  const { results } = await env.DB.prepare(`SELECT p.endpoint, p.p256dh, p.auth, u.client FROM push_subs p JOIN users u ON u.id = p.user_id
+      WHERE u.disabled = 0 AND (?1 IS NULL OR u.client = '' OR u.client = ?1) AND (?2 = 0 OR u.role = 'admin')`).bind(client, adminsOnly ? 1 : 0).all();
+  return results;
+}
+
+async function pushRoute(request, env, user, action) {
+  if (request.method === "GET") return json({ key: (await senderKeys(env)).public });
+  if (request.method === "POST" && action === "test") {
+    const { results } = await env.DB.prepare("SELECT endpoint, p256dh, auth FROM push_subs WHERE user_id = ?").bind(user.id).all();
+    if (!(await sendPush(env, results, { title: "SmartFox Den", body: "Notifications are working on this device.", tag: "test" }))) throw new HttpError(502, "The test could not be delivered. Turn notifications off and on again.");
+    return json({ ok: true });
+  }
+  const body = await readJson(request, 4096), endpoint = String(body.endpoint ?? "");
+  if (request.method === "DELETE") {
+    await env.DB.prepare("DELETE FROM push_subs WHERE endpoint = ? AND user_id = ?").bind(endpoint, user.id).run();
+    return json({ ok: true });
+  }
+  if (request.method !== "POST" || action) throw new HttpError(405, "Not allowed.");
+  const p256dh = String(body.keys?.p256dh ?? ""), auth = String(body.keys?.auth ?? "");
+  let valid = isPushService(endpoint);
+  try { valid &&= fromUrl64(p256dh).length === 65 && fromUrl64(auth).length === 16; } catch { valid = false; }
+  if (!valid) throw new HttpError(400, "This browser's notifications are not supported.");
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO push_subs (endpoint, user_id, p256dh, auth, created) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth`).bind(endpoint, user.id, p256dh, auth, now()),
+    env.DB.prepare("DELETE FROM push_subs WHERE user_id = ?1 AND endpoint NOT IN (SELECT endpoint FROM push_subs WHERE user_id = ?1 ORDER BY created DESC LIMIT 10)").bind(user.id),
+  ]);
+  return json({ ok: true });
+}
+
 async function quietly(work, what) {
   try { await work; } catch (error) {
     console.error(JSON.stringify({ message: what + " failed", error: String(error?.message ?? error) }));
@@ -168,6 +202,8 @@ async function sync(request, env, ctx) {
       const last = fresh.at(-1);
       ctx.waitUntil(quietly(notify(settings, "Attention", `Backup FAILED: ${device.name}`,
         [["Client", device.client], ["Computer", device.name], ["Reason", text(last.reason, 300) || "Not given"]]), "failure alert"));
+      ctx.waitUntil(quietly((async () => sendPush(env, await phonesFor(env, device.client),
+        { title: `Backup failed: ${device.name}`, body: `${device.client}. ${text(last.reason, 200) || "No reason given."}`, tag: "pc-" + device.id, pc: device.id }))(), "failure push"));
     }
   }
 
@@ -301,6 +337,7 @@ async function forgot(request, env, ctx) {
     // Asking again within an hour does not send the administrators another message.
     const user = await env.DB.prepare(`UPDATE users SET reset_asked = ?1 WHERE email = ?2 AND disabled = 0 AND (reset_asked IS NULL OR reset_asked < ?1 - 3600)
         RETURNING name, email`).bind(now(), email).first();
+    if (user) await quietly((async () => sendPush(env, await phonesFor(env, null, true), { title: "Someone forgot their password", body: `${user.name} (${user.email}) is asking for a reset link.`, tag: "password" }))(), "password push");
     if (user) await notify(await getSettings(env), "Warning", "Someone forgot their dashboard password", [["Name", user.name], ["Email", user.email], ["To do", "If it was really them, open Accounts and press Reset password"]]);
   })(), "password request"));
   return json({ ok: true });
@@ -312,6 +349,8 @@ async function setPassword(env, userId, password, keepSession = "") {
     env.DB.prepare("UPDATE users SET password = ?, reset_asked = NULL WHERE id = ?").bind(await hashPassword(password), userId),
     env.DB.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?").bind(userId, keepSession),
     env.DB.prepare("DELETE FROM invites WHERE user_id = ?").bind(userId),
+    // After a reset, phones stop getting notifications until someone signs in on them again.
+    ...(keepSession ? [] : [env.DB.prepare("DELETE FROM push_subs WHERE user_id = ?").bind(userId)]),
   ]);
 }
 
@@ -394,7 +433,7 @@ async function usersRoute(request, env, me, id, action) {
     return json({ ok: true });
   }
   if (request.method === "DELETE" && !action) {
-    await env.DB.batch(["DELETE FROM sessions WHERE user_id = ?", "DELETE FROM invites WHERE user_id = ?", "DELETE FROM users WHERE id = ?"]
+    await env.DB.batch(["DELETE FROM sessions WHERE user_id = ?", "DELETE FROM invites WHERE user_id = ?", "DELETE FROM push_subs WHERE user_id = ?", "DELETE FROM users WHERE id = ?"]
       .map((sql) => env.DB.prepare(sql).bind(id)));
     return json({ ok: true });
   }
@@ -529,16 +568,31 @@ async function housekeeping(env) {
     env.DB.prepare("UPDATE commands SET status = 'expired' WHERE status = 'pending' AND created < CASE kind WHEN 'stop' THEN ? ELSE ? END").bind(t - 10 * MIN, t - DAY),
     env.DB.prepare("DELETE FROM commands WHERE created < ?").bind(t - 90 * DAY),
   ]);
-  if (settings.alert_overdue !== "1" || !settings.webhook) return;
+  const phones = settings.alert_overdue === "1" ? await phonesFor(env, null) : [];
+  if (settings.alert_overdue !== "1" || !settings.webhook && !phones.length) return;
   const { results } = await env.DB.prepare(`SELECT id, name, client, good FROM (SELECT d.id, d.name, d.client, d.created, d.overdue_alerted,
       (SELECT MAX(finished) FROM jobs WHERE device_id = d.id AND status != 'failed') AS good FROM devices d)
       WHERE overdue_alerted = 0 AND COALESCE(good, created) < ? ORDER BY client, name LIMIT 100`)
     .bind(t - Number(settings.overdue_hours) * HOUR).all();
   if (!results.length) return;
+  // Each phone hears only about the clients its owner may see.
+  let reached = 0;
+  for (const client of new Set(phones.map((p) => p.client))) {
+    const theirs = results.filter((d) => !client || d.client === client);
+    if (theirs.length) reached += await sendPush(env, phones.filter((p) => p.client === client), {
+      title: theirs.length === 1 ? `Overdue: ${theirs[0].name}` : `${theirs.length} computers are overdue`,
+      body: theirs.length === 1 ? `${theirs[0].client}. No good backup in ${settings.overdue_hours} hours.` : theirs.slice(0, 6).map((d) => d.name).join(", ") + (theirs.length > 6 ? " and more" : ""),
+      tag: "overdue", pc: theirs.length === 1 ? theirs[0].id : undefined });
+  }
   const facts = results.slice(0, 20).map((d) => [`${d.client} / ${d.name}`, d.good ? `last good backup ${Math.floor((t - d.good) / HOUR)} hours ago` : "never backed up"]);
   if (results.length > 20) facts.push(["And", `${results.length - 20} more`]);
-  await notify(settings, "Warning", `${results.length} computer${results.length === 1 ? " is" : "s are"} overdue for a backup`, facts);
-  // Marked only after the message went out, so a failed delivery is tried again.
+  try {
+    await notify(settings, "Warning", `${results.length} computer${results.length === 1 ? " is" : "s are"} overdue for a backup`, facts);
+  } catch (error) {
+    if (!reached) throw error; // nobody heard, so try again in 15 minutes
+    console.error(JSON.stringify({ message: "overdue chat alert failed", error: String(error?.message ?? error) }));
+  }
+  // Marked only after someone was told, so a failed delivery is tried again.
   await env.DB.batch(results.map((d) => env.DB.prepare("UPDATE devices SET overdue_alerted = 1 WHERE id = ?").bind(d.id)));
 }
 
@@ -563,6 +617,7 @@ async function route(request, env, ctx) {
   }
   if (is("GET", "/api/overview")) return overview(env, user);
   if (area === "devices" && id) return deviceRoute(request, env, user, id, action);
+  if (area === "push") return pushRoute(request, env, user, id);
   if (is("POST", "/api/password")) return changePassword(request, env, user);
   if (area === "codes") { need(user, "organise"); return codesRoute(request, env, id); }
   if (url.pathname === "/api/settings") { need(user, "administer"); return settingsRoute(request, env); }
