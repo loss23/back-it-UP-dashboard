@@ -1,13 +1,15 @@
 // SmartFox Den dashboard: agents report here and pick up a small, fixed set of commands.
 // There is deliberately no command to read files, restore, change what or where a PC backs up,
-// or run anything else, so a stolen dashboard account cannot be used to take over a computer.
+// or run anything else. An update can only be one that SmartFox signed. So a stolen dashboard account cannot be used to take over a computer.
 
 import { fromUrl64, isPushService, sendPush, senderKeys } from "./push.js";
 
 const MIN = 60, HOUR = 3600, DAY = 86400;
 const SESSION_SECONDS = 12 * HOUR;
-const KINDS = ["run", "stop", "schedule", "keep_days"];
-const DEFAULTS = { overdue_hours: "48", webhook: "", alert_failed: "1", alert_overdue: "1" };
+const KINDS = ["run", "stop", "schedule", "keep_days", "update", "clear_alarm"];
+const RELEASES = "https://github.com/loss23/back-it-UP-dashboard/releases/latest";
+const VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/;
+const DEFAULTS = { overdue_hours: "48", webhook: "", alert_failed: "1", alert_overdue: "1", latest_version: "" };
 
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -165,6 +167,8 @@ function cleanInfo(info) {
     sources: (Array.isArray(info.sources) ? info.sources : []).slice(0, 30).map((s) => text(s, 260)),
     dest: text(info.dest, 260), keep_days: count(info.keep_days, 3650), schedule: text(info.schedule, 10),
     excludes: count(info.excludes, 10000), free: info.free == null ? null : count(info.free), admin: Boolean(info.admin),
+    service: Boolean(info.service), update_error: text(info.update_error, 300),
+    hold: info.hold && typeof info.hold === "object" ? { since: count(info.hold.since), why: text(info.hold.why, 300) } : null,
   });
 }
 
@@ -184,9 +188,9 @@ async function sync(request, env, ctx) {
   const firstJob = work.length;
   for (const j of jobs) {
     // Agents send how long ago a backup ended, so a PC with a wrong clock cannot confuse the history.
-    work.push(env.DB.prepare(`INSERT OR IGNORE INTO jobs (id, device_id, finished, status, reason, copied, bytes, skipped, online_only, seconds)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(j.id, device.id, t - count(j.age, 60 * DAY), j.status, text(j.reason, 300), count(j.copied), count(j.bytes), count(j.skipped), count(j.online_only), count(j.seconds)));
+    work.push(env.DB.prepare(`INSERT OR IGNORE INTO jobs (id, device_id, finished, status, reason, copied, bytes, skipped, online_only, seconds, alarm)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(j.id, device.id, t - count(j.age, 60 * DAY), j.status, text(j.reason, 300), count(j.copied), count(j.bytes), count(j.skipped), count(j.online_only), count(j.seconds), text(j.alarm, 300)));
   }
   for (const r of (Array.isArray(body.results) ? body.results : []).slice(0, 20)) {
     work.push(env.DB.prepare("UPDATE commands SET status = ?, message = ? WHERE id = ? AND device_id = ? AND status = 'sent'")
@@ -195,15 +199,16 @@ async function sync(request, env, ctx) {
   if (jobs.some((j) => j.status !== "failed")) work.push(env.DB.prepare("UPDATE devices SET overdue_alerted = 0 WHERE id = ?").bind(device.id));
   const outcome = await env.DB.batch(work);
 
-  const fresh = jobs.filter((j, i) => outcome[firstJob + i].meta.changes && j.status === "failed");
+  const fresh = jobs.filter((j, i) => outcome[firstJob + i].meta.changes && (j.status === "failed" || j.alarm));
   if (fresh.length) {
     const settings = await getSettings(env);
     if (settings.alert_failed === "1") {
-      const last = fresh.at(-1);
-      ctx.waitUntil(quietly(notify(settings, "Attention", `Backup FAILED: ${device.name}`,
-        [["Client", device.client], ["Computer", device.name], ["Reason", text(last.reason, 300) || "Not given"]]), "failure alert"));
+      const last = fresh.findLast((j) => j.alarm) ?? fresh.at(-1), alarm = text(last.alarm, 300);
+      const what = alarm ? "Possible ransomware" : "Backup FAILED", why = alarm || text(last.reason, 300) || "Not given";
+      ctx.waitUntil(quietly(notify(settings, "Attention", `${what}: ${device.name}`,
+        [["Client", device.client], ["Computer", device.name], [alarm ? "What changed" : "Reason", why]]), "failure alert"));
       ctx.waitUntil(quietly((async () => sendPush(env, await phonesFor(env, device.client),
-        { title: `Backup failed: ${device.name}`, body: `${device.client}. ${text(last.reason, 200) || "No reason given."}`, tag: "pc-" + device.id, pc: device.id }))(), "failure push"));
+        { title: `${alarm ? "Possible ransomware" : "Backup failed"}: ${device.name}`, body: `${device.client}. ${why.slice(0, 220)}`, tag: "pc-" + device.id, pc: device.id }))(), "failure push"));
     }
   }
 
@@ -211,8 +216,8 @@ async function sync(request, env, ctx) {
   let commands = [];
   if (can.length) {
     const { results } = await env.DB.prepare(`UPDATE commands SET status = 'sent' WHERE device_id = ? AND status = 'pending'
-        AND created > CASE kind WHEN 'stop' THEN ? ELSE ? END AND kind IN (${can.map(() => "?").join(",")}) RETURNING id, kind, args, created`)
-      .bind(device.id, t - 10 * MIN, t - DAY, ...can).all();
+        AND created > CASE kind WHEN 'stop' THEN ? WHEN 'update' THEN ? ELSE ? END AND kind IN (${can.map(() => "?").join(",")}) RETURNING id, kind, args, created`)
+      .bind(device.id, t - 10 * MIN, t - 7 * DAY, t - DAY, ...can).all();
     commands = results.sort((a, b) => a.created - b.created).map((c) => ({ id: c.id, kind: c.kind, args: JSON.parse(c.args) }));
   }
   return json({ commands, client: device.client, name: device.name });
@@ -446,9 +451,10 @@ async function overview(env, user) {
     getSettings(env),
     env.DB.prepare(`SELECT d.id, d.name, d.client, d.os, d.version, d.info, d.state, d.progress, d.created, d.last_seen,
         (SELECT MAX(finished) FROM jobs WHERE device_id = d.id AND status != 'failed') AS last_good,
-        (SELECT json_object('status', status, 'reason', reason, 'finished', finished, 'skipped', skipped)
+        (SELECT json_object('status', status, 'reason', reason, 'finished', finished, 'skipped', skipped, 'alarm', alarm)
            FROM jobs WHERE device_id = d.id ORDER BY finished DESC, rowid DESC LIMIT 1) AS last_job,
-        (SELECT COUNT(*) FROM commands WHERE device_id = d.id AND status = 'pending' AND kind = 'run' AND created > ?1) AS waiting
+        (SELECT COUNT(*) FROM commands WHERE device_id = d.id AND status = 'pending' AND kind = 'run' AND created > ?1) AS waiting,
+        (SELECT COUNT(*) FROM commands WHERE device_id = d.id AND kind = 'update' AND (status = 'pending' AND created > ?1 - 518400 OR status IN ('sent', 'done') AND created > ?1 + 85800)) AS updating
       FROM devices d WHERE ?2 = '' OR d.client = ?2 ORDER BY d.client COLLATE NOCASE, d.name COLLATE NOCASE`).bind(t - DAY, user.client).all(),
     env.DB.prepare(`SELECT device_id AS d, finished AS f, status AS s FROM jobs WHERE finished > ?1
       AND (?2 = '' OR device_id IN (SELECT id FROM devices WHERE client = ?2)) ORDER BY finished LIMIT 50000`).bind(t - 15 * DAY, user.client).all(),
@@ -456,7 +462,7 @@ async function overview(env, user) {
   ]);
   return json({
     me: { name: user.name, email: user.email, role: user.role, client: user.client, control: may.control(user), organise: may.organise(user), administer: may.administer(user) },
-    asking: asking.n,
+    asking: asking.n, latest: settings.latest_version,
     now: t, overdue_hours: Number(settings.overdue_hours), recent: recent.results,
     devices: devices.results.map((d) => ({ ...d, info: JSON.parse(d.info), last_job: d.last_job && JSON.parse(d.last_job) })),
   });
@@ -467,7 +473,7 @@ async function deviceRoute(request, env, user, id, action) {
   if (!device) throw new HttpError(404, "That computer is no longer in the dashboard.");
   if (request.method === "GET" && !action) {
     const [jobs, commands] = await env.DB.batch([
-      env.DB.prepare("SELECT finished, status, reason, copied, bytes, skipped, online_only, seconds FROM jobs WHERE device_id = ? ORDER BY finished DESC, rowid DESC LIMIT 30").bind(id),
+      env.DB.prepare("SELECT finished, status, reason, copied, bytes, skipped, online_only, seconds, alarm FROM jobs WHERE device_id = ? ORDER BY finished DESC, rowid DESC LIMIT 30").bind(id),
       env.DB.prepare("SELECT id, kind, args, created, status, message, who FROM commands WHERE device_id = ? ORDER BY created DESC LIMIT 8").bind(id),
     ]);
     return json({ now: now(), jobs: jobs.results, commands: commands.results.map((c) => ({ ...c, args: JSON.parse(c.args) })) });
@@ -498,6 +504,12 @@ async function deviceRoute(request, env, user, id, action) {
       const days = Number(body.days);
       if (!Number.isInteger(days) || days !== 0 && days < 7 || days > 3650) throw new HttpError(400, "Keep old versions for at least 7 days, or 0 for ever.");
       args = { days };
+    }
+    if (body.kind === "update" || body.kind === "clear_alarm") need(user, "organise");
+    if (body.kind === "update") {
+      const { latest_version: latest } = await getSettings(env);
+      if (!latest || body.version !== latest) throw new HttpError(400, "Only the newest version can be installed. Refresh the page and try again.");
+      args = { version: latest };
     }
     await env.DB.batch([
       env.DB.prepare("DELETE FROM commands WHERE device_id = ? AND kind = ? AND status = 'pending'").bind(id, body.kind),
@@ -557,15 +569,26 @@ async function settingsRoute(request, env) {
 
 // ---------------------------------------------------------------- every 15 minutes
 
+/** GitHub answers with a redirect to the newest release, which names its version. */
+async function findNewestVersion(env) {
+  const response = await fetch(RELEASES, { redirect: "manual", headers: { "User-Agent": "SmartFox-Den-dashboard" }, signal: AbortSignal.timeout(10_000) });
+  await response.body?.cancel();
+  const version = /\/releases\/tag\/v([\d.]+)$/.exec(response.headers.get("Location") ?? "")?.[1] ?? "";
+  if (VERSION.test(version)) {
+    await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('latest_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").bind(version).run();
+  }
+}
+
 async function housekeeping(env) {
   const t = now(), settings = await getSettings(env);
+  await quietly(findNewestVersion(env), "looking for a new version");
   await env.DB.batch([
     env.DB.prepare("DELETE FROM sessions WHERE expires < ?").bind(t),
     env.DB.prepare("DELETE FROM invites WHERE expires < ?").bind(t),
     env.DB.prepare("DELETE FROM attempts WHERE at < ?").bind(t - HOUR),
     env.DB.prepare("DELETE FROM codes WHERE expires < ?").bind(t),
     env.DB.prepare("DELETE FROM jobs WHERE finished < ?").bind(t - 400 * DAY),
-    env.DB.prepare("UPDATE commands SET status = 'expired' WHERE status = 'pending' AND created < CASE kind WHEN 'stop' THEN ? ELSE ? END").bind(t - 10 * MIN, t - DAY),
+    env.DB.prepare("UPDATE commands SET status = 'expired' WHERE status = 'pending' AND created < CASE kind WHEN 'stop' THEN ? WHEN 'update' THEN ? ELSE ? END").bind(t - 10 * MIN, t - 7 * DAY, t - DAY),
     env.DB.prepare("DELETE FROM commands WHERE created < ?").bind(t - 90 * DAY),
   ]);
   const phones = settings.alert_overdue === "1" ? await phonesFor(env, null) : [];
