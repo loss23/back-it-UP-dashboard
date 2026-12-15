@@ -119,12 +119,15 @@ async function refresh() {
   clearTimeout(timer);
   try {
     data = await api("overview");
-    $("open-users").hidden = $("open-settings").hidden = !data.me.administer; $("open-add").hidden = !data.me.organise; $("open-me").textContent = data.me.name;
+    $("open-users").hidden = $("open-settings").hidden = !data.me.administer; $("open-add").hidden = !data.me.organise; $("open-me").replaceChildren(el("span", {}, data.me.name), el("em", {}, "Me"));
     $("login").hidden = true; $("app").hidden = false; $("stale").textContent = "";
     if (!$("fleet").querySelector(":focus-visible")) draw(); // keep the place of someone using the keyboard
     else for (const d of data.devices) d.health = health(d);
     if (openId && !$("device").contains(document.activeElement?.closest("input"))) await drawDevice();
-  } catch (error) { if (!$("app").hidden) $("stale").textContent = error.message + " What you see may be out of date."; }
+    $("offline").hidden = true;
+  } catch (error) {
+    if ($("app").hidden && $("login").hidden) { $("offline").hidden = false; return; }
+    if (!$("app").hidden) $("stale").textContent = error.message + " What you see may be out of date."; }
   if (!$("app").hidden) timer = setTimeout(refresh, document.hidden ? 60000 : 10000);
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("app").hidden) refresh(); });
@@ -153,6 +156,7 @@ async function drawDevice() {
     try { await api("devices/" + id, "DELETE"); $("device").close(); refresh(); } catch (e) { error.textContent = e.message; }
   } }, "Remove from dashboard");
   body.replaceChildren(...[
+    el("button", { class: "shut", "aria-label": "Close", onclick: () => $("device").close() }, "\u2715"),
     el("h2", {}, d.name),
     el("p", {}, el("span", { class: "status " + h.key }, h.text), h.note ? `. ${h.note}` : ""), days(d), error,
     el("dl", {}, ...[["Client", d.client], ["Seen", h.online ? "Online now" : ago(d.last_seen, data.now)], ["Last good backup", d.last_good ? when(d.last_good) : "None yet"],
@@ -288,7 +292,7 @@ async function showLogin() {
   [$("login-text").textContent, $("password-label").textContent, $("login-go").textContent] = words;
   for (const label of document.querySelectorAll("[data-for]")) { label.hidden = !label.dataset.for.split(" ").includes(mode); label.querySelector("input").required = !label.hidden; }
   $("password").autocomplete = mode === "login" ? "current-password" : "new-password";
-  $("app").hidden = true; $("login").hidden = false; data = null;
+  $("app").hidden = $("offline").hidden = true; $("login").hidden = false; data = null;
   document.querySelector("#login label:not([hidden]) input").focus();
 }
 $("login-form").onsubmit = async (e) => {
@@ -301,4 +305,22 @@ $("login-form").onsubmit = async (e) => {
     invite = null; $("login-form").reset(); await refresh();
   } catch (x) { error.textContent = x.message; if (mode === "invite" && /link/.test(x.message)) { invite = null; } }
 };
+$("retry").onclick = refresh;
+addEventListener("online", () => { if (!$("offline").hidden || !$("app").hidden) refresh(); });
+
+// ---------------------------------------------------------------- saved to a phone or computer like an app
+
+let offer = null;
+const installed = () => matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+const iPhone = /iphone|ipad|ipod/i.test(navigator.userAgent) || navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
+function paintInstall() { for (const button of document.querySelectorAll(".install")) button.hidden = installed() || !offer && !iPhone; }
+addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); offer = e; paintInstall(); });
+addEventListener("appinstalled", () => { offer = null; paintInstall(); });
+for (const button of document.querySelectorAll(".install")) button.onclick = async () => {
+  if (!offer) { $("install").showModal(); return; } // iPhones have no install prompt, so show the steps
+  offer.prompt(); await offer.userChoice; offer = null; paintInstall();
+};
+paintInstall();
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => { /* the site works without it */ });
+
 if (invite) showLogin(); else refresh();

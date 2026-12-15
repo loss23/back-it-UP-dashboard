@@ -3,6 +3,8 @@
   "name": "back-it-up-dashboard",
   "main": "src/index.js",
   "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false, // old versions must not stay reachable
   "assets": { "directory": "./public", "run_worker_first": ["/api/*"] },
   // Deploying to another account? Run "npx wrangler d1 create back-it-up" and paste the id it prints here.
   "d1_databases": [

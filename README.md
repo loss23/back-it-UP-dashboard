@@ -37,6 +37,11 @@ Protect the whole site, but add a Bypass rule for `/api/enroll` and `/api/sync`,
 Press **Add computers** to make a code for a client. On each PC open back-it-UP, press **Dashboard...** and enter the
 address and code. To do it from a script: `"back-it-UP.exe" connect https://ADDRESS CODE`
 
+## Put it on your phone
+
+Open the dashboard in your phone's browser and press **Install app**. On iPhone it shows the steps (Share, then
+Add to Home Screen). It opens full screen like any app. Nothing about your PCs is saved on the phone.
+
 ## What the dashboard can do to a PC
 
 Start or stop a backup, change the daily time, and change how long old versions are kept (at least 7 days).
