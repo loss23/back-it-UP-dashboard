@@ -1,0 +1,304 @@
+"use strict";
+const $ = (id) => document.getElementById(id);
+const HOUR = 3600, DAY = 86400;
+let data = null, filter = "all", openId = null, timer = null;
+
+/** Build an element. Text is always set as text, never as HTML, because it comes from other computers. */
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (key === "class") node.className = value;
+    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else if (key in node) node[key] = value;
+    else node.setAttribute(key, value);
+  }
+  node.append(...children.filter((c) => c !== null && c !== undefined && c !== ""));
+  return node;
+}
+
+async function api(path, method = "GET", body) {
+  let response;
+  try {
+    response = await fetch("/api/" + path, { method, headers: body ? { "Content-Type": "application/json" } : {}, body: body && JSON.stringify(body) });
+  } catch { throw new Error("Cannot reach the dashboard server. Check your connection."); }
+  const answer = await response.json().catch(() => ({}));
+  if (response.status === 401) await showLogin();
+  if (!response.ok) throw new Error(answer.error || "Something went wrong.");
+  return answer;
+}
+
+const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
+function ago(time, now) {
+  const s = Math.max(0, now - time);
+  if (s < 90) return "just now";
+  if (s < HOUR) return plural(Math.round(s / 60), "minute") + " ago";
+  if (s < 36 * HOUR) return plural(Math.round(s / HOUR), "hour") + " ago";
+  return plural(Math.round(s / DAY), "day") + " ago";
+}
+function size(bytes) {
+  for (const unit of ["B", "KB", "MB", "GB"]) { if (bytes < 1024) return `${bytes.toFixed(unit === "B" ? 0 : 1)} ${unit}`; bytes /= 1024; }
+  return bytes.toFixed(2) + " TB";
+}
+const when = (t) => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+
+/** One plain answer to "is this computer all right?" */
+function health(d) {
+  const { now, overdue_hours } = data, online = now - d.last_seen < 200;
+  if (d.state === "running" && online) return { key: "running", text: `Backing up, ${d.progress}%`, online };
+  if (d.last_job?.status === "failed") return { key: "failed", text: "Last backup failed", note: d.last_job.reason, online };
+  if (now - (d.last_good ?? d.created) > overdue_hours * HOUR) return { key: "overdue", text: "Overdue", online };
+  if (!d.last_good) return { key: "new", text: "Waiting for first backup", online };
+  return { key: "ok", text: "Protected", note: d.last_job.skipped ? plural(d.last_job.skipped, "file") + " skipped" : "", online };
+}
+const groups = { all: "All", failed: "Failed", overdue: "Overdue", running: "Backing up", new: "Waiting", ok: "Protected", offline: "Offline" };
+const matches = (d, key) => key === "all" || (key === "offline" ? !d.health.online : d.health.key === key);
+
+function days(d) {
+  const strip = el("div", { class: "days", role: "img" }), start = new Date(data.now * 1000);
+  start.setHours(0, 0, 0, 0);
+  const jobs = data.recent.filter((j) => j.d === d.id);
+  let good = 0;
+  for (let i = 13; i >= 0; i--) {
+    const from = new Date(start); from.setDate(from.getDate() - i);
+    const to = new Date(from); to.setDate(to.getDate() + 1);
+    const that = jobs.filter((j) => j.f >= from / 1000 && j.f < to / 1000).map((j) => j.s);
+    // A day counts as covered if any backup that day worked.
+    const status = that.includes("ok") ? "ok" : that.includes("skipped") ? "skipped" : that.includes("failed") ? "failed" : "";
+    if (status === "ok" || status === "skipped") good++;
+    strip.append(el("i", { class: status, title: `${from.toLocaleDateString()}: ${{ ok: "backed up", skipped: "backed up, some files skipped", failed: "failed" }[status] ?? "no backup"}` }));
+  }
+  strip.setAttribute("aria-label", `Backed up on ${good} of the last 14 days`);
+  return strip;
+}
+
+async function command(d, body, button) {
+  button.disabled = true;
+  try { await api(`devices/${d.id}/command`, "POST", body); await refresh(); } catch (error) { alertIn(button, error); } finally { button.disabled = false; }
+}
+function alertIn(node, error) {
+  const box = node.closest(".body")?.querySelector(".error") ?? $("stale");
+  box.textContent = error.message;
+}
+
+function row(d) {
+  const h = d.health, busy = h.key === "running";
+  const meter = busy ? el("div", { class: "meter" }, el("i")) : null;
+  if (meter) meter.firstChild.style.width = d.progress + "%";
+  return el("div", { class: "pc" },
+    el("div", {}, el("button", { class: "name", onclick: () => openDevice(d.id) }, d.name), el("small", {}, h.online ? "Online" : "Offline, last seen " + ago(d.last_seen, data.now))),
+    el("div", {}, el("span", { class: "status " + h.key }, h.text), meter,
+      el("small", {}, h.note || "", h.note && d.last_good ? " · " : "", d.last_good && !busy ? "Last good " + ago(d.last_good, data.now) : "")),
+    days(d),
+    el("div", { class: "free" }, d.info.free != null ? size(d.info.free) + " free" : "", el("small", {}, d.info.schedule && d.info.schedule !== "off" ? "Daily at " + d.info.schedule : "No daily time set")),
+    !data.me.control ? el("span") : busy ? el("button", { onclick: (e) => command(d, { kind: "stop" }, e.target) }, "Stop")
+      : el("button", { disabled: Boolean(d.waiting), title: d.waiting && !h.online ? "Starts when the computer is back online" : "", onclick: (e) => command(d, { kind: "run" }, e.target) }, d.waiting ? "Waiting for PC" : "Back up now"));
+}
+
+function draw() {
+  for (const d of data.devices) d.health = health(d);
+  const all = data.devices, bad = all.filter((d) => ["failed", "overdue"].includes(d.health.key)).length;
+  $("headline").textContent = !all.length ? "No computers connected yet" : bad ? `${bad} of ${plural(all.length, "computer")} need${bad === 1 ? "s" : ""} attention`
+    : all.some((d) => d.health.key === "new") ? "No problems. Some computers are waiting for their first backup" : all.length === 1 ? "Your computer is protected" : `All ${all.length} computers are protected`;
+  document.title = (bad ? `(${bad}) ` : "") + "back-it-UP dashboard";
+  if (filter !== "all" && !all.some((d) => matches(d, filter))) filter = "all";
+  $("filters").replaceChildren(...Object.entries(groups).map(([key, label]) => [key, label, all.filter((d) => matches(d, key)).length])
+    .filter(([key, , n]) => n || key === "all").map(([key, label, n]) => el("button", { "aria-pressed": String(filter === key), onclick: () => { filter = key; draw(); } }, `${label} ${n}`)));
+  const order = ["failed", "overdue", "running", "new", "ok"], find = $("search").value.trim().toLowerCase();
+  const shown = all.filter((d) => matches(d, filter) && (d.name + " " + d.client).toLowerCase().includes(find));
+  const byClient = Map.groupBy ? Map.groupBy(shown, (d) => d.client) : shown.reduce((m, d) => m.set(d.client, [...(m.get(d.client) ?? []), d]), new Map());
+  const worst = (list) => Math.min(...list.map((d) => order.indexOf(d.health.key)), 2); // clients with problems first
+  const fleet = [...byClient].sort((a, b) => worst(a[1]) - worst(b[1]) || a[0].localeCompare(b[0])).map(([client, list]) => el("section", {}, el("h2", { class: "client" }, client),
+    ...list.sort((a, b) => order.indexOf(a.health.key) - order.indexOf(b.health.key) || a.name.localeCompare(b.name)).map(row)));
+  if (!all.length) fleet.push(el("p", { class: "empty" }, data.me.organise ? "Press Add computers to make a code, then enter it in back-it-UP on each PC. They show up here within a minute." : "Computers show up here once an administrator connects them."));
+  else if (!shown.length) fleet.push(el("p", { class: "empty" }, "No computer matches that search."));
+  $("fleet").replaceChildren(...fleet);
+  $("clients").replaceChildren(...[...new Set(all.map((d) => d.client))].map((value) => el("option", { value })));
+}
+
+async function refresh() {
+  clearTimeout(timer);
+  try {
+    data = await api("overview");
+    $("open-users").hidden = $("open-settings").hidden = !data.me.administer; $("open-add").hidden = !data.me.organise; $("open-me").textContent = data.me.name;
+    $("login").hidden = true; $("app").hidden = false; $("stale").textContent = "";
+    if (!$("fleet").querySelector(":focus-visible")) draw(); // keep the place of someone using the keyboard
+    else for (const d of data.devices) d.health = health(d);
+    if (openId && !$("device").contains(document.activeElement?.closest("input"))) await drawDevice();
+  } catch (error) { if (!$("app").hidden) $("stale").textContent = error.message + " What you see may be out of date."; }
+  if (!$("app").hidden) timer = setTimeout(refresh, document.hidden ? 60000 : 10000);
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("app").hidden) refresh(); });
+
+// ---------------------------------------------------------------- one computer
+
+function openDevice(id) { openId = id; $("device").firstElementChild.replaceChildren(el("p", {}, "Loading...")); $("device").showModal(); drawDevice(); }
+$("device").addEventListener("close", () => { openId = null; });
+
+async function drawDevice() {
+  const id = openId, d = data.devices.find((x) => x.id === id), body = $("device").firstElementChild;
+  if (!d) { $("device").close(); return; }
+  let detail;
+  try { detail = await api("devices/" + id); } catch (error) { body.replaceChildren(el("p", { class: "error" }, error.message)); return; }
+  if (openId !== id) return;
+  const h = d.health, info = d.info, error = el("p", { class: "error", role: "alert" });
+  const time = el("input", { type: "time", value: /^\d/.test(info.schedule) ? info.schedule : "20:00", "aria-label": "Daily time" });
+  const keep = el("input", { type: "number", min: 0, max: 3650, value: info.keep_days ?? 30, "aria-label": "Days to keep old versions" });
+  const name = el("input", { value: d.name, maxLength: 80 }), client = el("input", { value: d.client, maxLength: 80 });
+  const names = { run: "Back up now", stop: "Stop", schedule: "Change daily time", keep_days: "Change how long old versions are kept" };
+  const manage = data.me.control, own = data.me.organise;
+  const states = { pending: h.online ? "Waiting" : "Waiting for the PC to come online", sent: "Sent", done: "Done", failed: "Did not work", expired: "Expired" };
+  const results = { ok: "Backed up", skipped: "Backed up, files skipped", failed: "Failed" };
+  const remove = el("button", { class: "danger", onclick: async () => {
+    if (remove.dataset.sure !== "1") { remove.dataset.sure = "1"; remove.textContent = "Press again to remove it and its history"; return; }
+    try { await api("devices/" + id, "DELETE"); $("device").close(); refresh(); } catch (e) { error.textContent = e.message; }
+  } }, "Remove from dashboard");
+  body.replaceChildren(...[
+    el("h2", {}, d.name),
+    el("p", {}, el("span", { class: "status " + h.key }, h.text), h.note ? `. ${h.note}` : ""), days(d), error,
+    el("dl", {}, ...[["Client", d.client], ["Seen", h.online ? "Online now" : ago(d.last_seen, data.now)], ["Last good backup", d.last_good ? when(d.last_good) : "None yet"],
+      ["Backs up", (info.sources ?? []).join(", ") || "Not set up on the PC yet"], ["To", info.dest || "Not set up on the PC yet"],
+      ["Free space there", info.free != null ? size(info.free) : "Unknown"], ["Left out", info.excludes ? plural(info.excludes, "pattern") : "Nothing extra"],
+      ["Runs as", info.admin ? "Administrator" : "Standard user, so other users' files are skipped"], ["System", d.os + ", back-it-UP " + d.version]]
+      .flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])),
+    manage ? el("h3", {}, "Manage") : null,
+    manage ? el("div", { class: "stack" },
+      el("div", { class: "row" }, h.key === "running" ? el("button", { onclick: (e) => command(d, { kind: "stop" }, e.target) }, "Stop this backup")
+        : el("button", { class: "go", disabled: Boolean(d.waiting), onclick: (e) => command(d, { kind: "run" }, e.target) }, d.waiting ? "Waiting for PC" : "Back up now")),
+      el("div", { class: "row" }, el("label", {}, "Every day at", time), el("button", { onclick: (e) => command(d, { kind: "schedule", time: time.value }, e.target) }, "Set time"),
+        el("button", { onclick: (e) => command(d, { kind: "schedule", time: "off" }, e.target) }, "Turn off")),
+      el("div", { class: "row" }, el("label", {}, "Keep old versions for", keep, "days"), el("button", { onclick: (e) => command(d, { kind: "keep_days", days: Number(keep.value) }, e.target) }, "Set")),
+      el("p", { class: "dim" }, "At least 7 days, or 0 for ever. What gets backed up, and where to, can only be changed on the PC itself.")) : null,
+    el("h3", {}, "Backups"),
+    detail.jobs.length ? el("div", { class: "list" }, ...detail.jobs.map((j) => el("div", {},
+      el("span", {}, el("span", { class: "status " + j.status }, results[j.status]), el("small", { class: "sub" }, j.reason || `${plural(j.copied, "file")} copied (${size(j.bytes)})${j.skipped ? `, ${j.skipped.toLocaleString()} skipped` : ""}${j.online_only ? `, ${j.online_only.toLocaleString()} online-only not included` : ""}`)),
+      el("span", {}, when(j.finished))))) : el("p", { class: "dim" }, "No backups reported yet."),
+    detail.commands.length ? el("h3", {}, "Sent from here") : null,
+    detail.commands.length ? el("div", { class: "list" }, ...detail.commands.map((c) => el("div", {},
+      el("span", {}, names[c.kind] + (c.args.time ? `: ${c.args.time}` : c.args.days !== undefined ? `: ${c.args.days || "for ever"}` : "")),
+      el("span", {}, states[c.status] + (c.message ? ". " + c.message : ""), el("small", { class: "sub" }, `${c.who ? c.who + ", " : ""}${when(c.created)}`))))) : null,
+    own ? el("h3", {}, "Details") : null,
+    own ? el("form", { onsubmit: async (e) => { e.preventDefault(); try { await api("devices/" + id, "PATCH", { name: name.value, client: client.value }); document.activeElement.blur(); await refresh(); } catch (x) { error.textContent = x.message; } } },
+      el("label", {}, "Name", name), el("label", {}, "Client", client), el("div", { class: "row" }, el("button", {}, "Save details"))) : null,
+    el("div", { class: "row sub" }, data.me.administer ? remove : null, el("button", { onclick: () => $("device").close() }, "Close")),
+    data.me.administer ? el("p", { class: "dim" }, "Removing only disconnects the PC. Its backups are not touched.") : null].filter(Boolean));
+}
+
+// ---------------------------------------------------------------- codes, settings, signing in
+
+async function drawCodes() {
+  const { codes, now } = await api("codes");
+  $("codes").replaceChildren(codes.length ? el("div", { class: "list" }, ...codes.map((c) => el("div", {},
+    el("span", {}, c.client, el("small", { class: "sub" }, `${plural(c.uses, "computer")} added, ${plural(Math.ceil((c.expires - now) / DAY), "day")} left`)),
+    el("button", { class: "danger", onclick: async () => { await api("codes/" + c.id, "DELETE"); drawCodes(); } }, "Cancel code")))) : el("p", { class: "dim" }, "None."));
+}
+const fail = (dialog) => (error) => { $(dialog).querySelector(".error").textContent = error.message; };
+$("open-add").onclick = () => { $("new-code").hidden = true; $("add").querySelector(".error").textContent = ""; $("add").showModal(); drawCodes().catch(fail("add")); };
+$("code-form").onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    const { code } = await api("codes", "POST", { client: $("code-client").value });
+    $("code-address").textContent = location.origin; $("code-value").textContent = code; $("new-code").hidden = false;
+    await drawCodes();
+  } catch (error) { fail("add")(error); }
+};
+$("copy-code").onclick = async () => {
+  try { await navigator.clipboard.writeText(`Address: ${location.origin}\nCode: ${$("code-value").textContent}`); $("copy-code").textContent = "Copied"; setTimeout(() => { $("copy-code").textContent = "Copy both"; }, 1500); }
+  catch { fail("add")(new Error("Copying was blocked by the browser. Select the text instead.")); }
+};
+$("open-settings").onclick = async () => {
+  try {
+    const s = await api("settings");
+    $("webhook").value = ""; $("overdue").value = s.overdue_hours; $("alert-failed").checked = s.alert_failed; $("alert-overdue").checked = s.alert_overdue;
+    $("webhook-now").textContent = s.webhook_host ? `Now sending to ${s.webhook_host}. Leave empty to keep it.` : "No chat link yet, so nothing is sent.";
+    $("settings").querySelector(".error").textContent = ""; $("settings").showModal();
+  } catch (error) { $("stale").textContent = error.message; }
+};
+$("settings-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const body = { overdue_hours: Number($("overdue").value), alert_failed: $("alert-failed").checked, alert_overdue: $("alert-overdue").checked, test: e.submitter?.value === "test" };
+  if ($("webhook").value.trim()) body.webhook = $("webhook").value;
+  try { await api("settings", "PUT", body); $("settings").close(); refresh(); } catch (error) { fail("settings")(error); }
+};
+for (const button of document.querySelectorAll("dialog .close")) button.onclick = () => button.closest("dialog").close();
+$("search").oninput = () => data && draw();
+$("sign-out").onclick = async () => { await api("logout", "POST").catch(() => {}); showLogin(); };
+
+const roles = { admin: "Administrator", tech: "Technician", viewer: "Viewer" };
+const reach = (u) => roles[u.role] + (u.client ? `, only ${u.client}` : ", every client");
+$("open-me").onclick = () => {
+  $("me-name").textContent = data.me.name; $("me-role").textContent = `${data.me.email}. ${reach(data.me)}.`;
+  $("password-form").reset(); $("me").querySelector(".error").textContent = ""; $("me").showModal();
+};
+$("password-form").onsubmit = async (e) => {
+  e.preventDefault();
+  try { await api("password", "POST", { current: $("old-password").value, next: $("next-password").value }); $("me").close(); } catch (error) { fail("me")(error); }
+};
+
+let editing = null;
+function editUser(u) {
+  editing = u;
+  $("user-form").reset(); $("users").querySelector(".error").textContent = "";
+  $("user-title").textContent = u ? "Change " + u.name : "Add an account"; $("user-save").textContent = u ? "Save" : "Make invite link";
+  $("user-email").disabled = Boolean(u); $("user-cancel").hidden = $("user-off-row").hidden = !u;
+  if (u) { $("user-name").value = u.name; $("user-email").value = u.email; $("user-role").value = u.role; $("user-client").value = u.client; $("user-off").checked = Boolean(u.disabled); $("user-name").focus(); }
+}
+function showLink({ token, name }) { $("link-name").textContent = name; $("link-value").value = `${location.origin}/#invite=${token}`; $("user-link").hidden = false; }
+async function drawUsers() {
+  const { users, now } = await api("users");
+  $("user-list").replaceChildren(el("div", { class: "list" }, ...users.map((u) => {
+    const remove = el("button", { class: "danger", onclick: async () => {
+      if (remove.dataset.sure !== "1") { remove.dataset.sure = "1"; remove.textContent = "Press again"; return; }
+      try { await api("users/" + u.id, "DELETE"); editUser(null); await drawUsers(); } catch (error) { fail("users")(error); }
+    } }, "Remove");
+    const mine = u.email === data.me.email;
+    return el("div", {}, el("span", {}, u.name, u.disabled ? el("span", { class: "overdue" }, " (off)") : "",
+      el("small", { class: "sub" }, `${u.email}. ${reach(u)}. ${u.ready ? u.last_login ? "Signed in " + ago(u.last_login, now) : "" : "Has not used the invite yet"}`)),
+      el("span", {}, mine ? "You" : el("span", { class: "row" },
+        u.disabled ? null : el("button", { onclick: async () => { try { showLink(await api(`users/${u.id}/link`, "POST")); } catch (error) { fail("users")(error); } } }, u.ready ? "Reset password" : "New link"),
+        el("button", { onclick: () => editUser(u) }, "Change"), remove)));
+  })));
+}
+$("open-users").onclick = () => { $("user-link").hidden = true; editUser(null); $("users").showModal(); drawUsers().catch(fail("users")); };
+$("user-cancel").onclick = () => editUser(null);
+$("user-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const body = { name: $("user-name").value, role: $("user-role").value, client: $("user-client").value };
+  try {
+    if (editing) await api("users/" + editing.id, "PATCH", { ...body, disabled: $("user-off").checked });
+    else showLink(await api("users", "POST", { ...body, email: $("user-email").value }));
+    editUser(null); await drawUsers();
+  } catch (error) { fail("users")(error); }
+};
+$("copy-link").onclick = async () => {
+  $("link-value").select();
+  try { await navigator.clipboard.writeText($("link-value").value); $("copy-link").textContent = "Copied"; setTimeout(() => { $("copy-link").textContent = "Copy link"; }, 1500); } catch { /* it is selected, ready to copy by hand */ }
+};
+
+// The invite is after the # so it never reaches a server log, and it leaves the address bar at once.
+let invite = /^#invite=([\w-]+)$/.exec(location.hash)?.[1], mode = "login";
+if (location.hash) history.replaceState(null, "", location.pathname);
+async function showLogin() {
+  clearTimeout(timer);
+  for (const d of document.querySelectorAll("dialog[open]")) d.close();
+  let setup = false;
+  if (!invite) try { setup = (await (await fetch("/api/start")).json()).setup; } catch { /* the sign-in form will say what is wrong */ }
+  mode = invite ? "invite" : setup ? "setup" : "login";
+  const words = { login: ["SmartFox Solutions backup dashboard", "Password", "Sign in"], invite: ["Choose a password to finish your account.", "New password (12 characters or more)", "Save and sign in"],
+    setup: ["Make the first administrator. The setup key is the SETUP_KEY you set when putting this site online.", "Password (12 characters or more)", "Create account"] }[mode];
+  [$("login-text").textContent, $("password-label").textContent, $("login-go").textContent] = words;
+  for (const label of document.querySelectorAll("[data-for]")) { label.hidden = !label.dataset.for.split(" ").includes(mode); label.querySelector("input").required = !label.hidden; }
+  $("password").autocomplete = mode === "login" ? "current-password" : "new-password";
+  $("app").hidden = true; $("login").hidden = false; data = null;
+  document.querySelector("#login label:not([hidden]) input").focus();
+}
+$("login-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const error = $("login").querySelector(".error"), password = $("password").value; error.textContent = "";
+  try {
+    if (mode === "invite") await api("invite", "POST", { token: invite, password });
+    else if (mode === "setup") await api("setup", "POST", { key: $("setup-key").value, name: $("setup-name").value, email: $("email").value, password });
+    else await api("login", "POST", { email: $("email").value, password });
+    invite = null; $("login-form").reset(); await refresh();
+  } catch (x) { error.textContent = x.message; if (mode === "invite" && /link/.test(x.message)) { invite = null; } }
+};
+if (invite) showLogin(); else refresh();

@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>back-it-UP dashboard</title>
+<link rel="icon" href="/fox.svg">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<main id="login" hidden>
+  <form id="login-form">
+    <img src="/fox.svg" alt="" width="72" height="72">
+    <h1>back-it-UP</h1>
+    <p id="login-text"></p>
+    <label data-for="setup">Setup key <input id="setup-key" type="password" autocomplete="off"></label>
+    <label data-for="setup">Your name <input id="setup-name" autocomplete="name" maxlength="80"></label>
+    <label data-for="setup login">Email <input id="email" type="email" autocomplete="username"></label>
+    <label data-for="setup login invite"><span id="password-label">Password</span> <input id="password" type="password"></label>
+    <button class="go" id="login-go"></button>
+    <p class="error" role="alert"></p>
+  </form>
+</main>
+
+<div id="app" hidden>
+  <header>
+    <img src="/fox.svg" alt="" width="30" height="30">
+    <strong>back-it-UP</strong><span class="by">by SmartFox Solutions</span>
+    <nav>
+      <button id="open-users">Accounts</button>
+      <button id="open-settings">Alerts</button>
+      <button id="open-me"></button>
+      <button id="open-add" class="go">Add computers</button>
+    </nav>
+  </header>
+  <main>
+    <h1 id="headline"></h1>
+    <p id="stale" class="error" role="status"></p>
+    <div class="tools">
+      <div id="filters" role="group" aria-label="Show"></div>
+      <input id="search" type="search" placeholder="Find a computer or client" aria-label="Find a computer or client">
+    </div>
+    <div id="fleet"></div>
+  </main>
+</div>
+
+<dialog id="device"><div class="body"></div></dialog>
+
+<dialog id="add"><div class="body">
+  <h2>Add computers</h2>
+  <form id="code-form">
+    <label>Client <input id="code-client" list="clients" maxlength="80" required placeholder="Who the computers belong to"></label>
+    <datalist id="clients"></datalist>
+    <button class="go">Make a code</button>
+  </form>
+  <div id="new-code" hidden>
+    <p>On each computer, open back-it-UP, press <b>Dashboard...</b> and enter:</p>
+    <dl><dt>Address</dt><dd id="code-address"></dd><dt>Code</dt><dd id="code-value"></dd></dl>
+    <button id="copy-code">Copy both</button>
+    <p class="dim">The code works for 7 days on any number of computers. It is shown only once.</p>
+  </div>
+  <h3>Codes in use</h3>
+  <div id="codes"></div>
+  <p class="error" role="alert"></p>
+  <button class="close">Close</button>
+</div></dialog>
+
+<dialog id="settings"><div class="body">
+  <h2>Alerts</h2>
+  <form id="settings-form">
+    <label>Chat link <input id="webhook" type="url" autocomplete="off" placeholder="Teams, Slack or Discord webhook link"></label>
+    <p class="dim" id="webhook-now"></p>
+    <label class="tick"><input type="checkbox" id="alert-failed"> Tell me when a backup fails</label>
+    <label class="tick"><input type="checkbox" id="alert-overdue"> Tell me when a computer is overdue</label>
+    <label>Overdue after <span class="inline"><input id="overdue" type="number" min="6" max="1440" required> hours without a good backup</span></label>
+    <p class="error" role="alert"></p>
+    <div class="row"><button class="go" value="save">Save</button><button value="test">Save and send a test</button><button type="button" class="close">Close</button></div>
+  </form>
+</div></dialog>
+
+<dialog id="me"><div class="body">
+  <h2 id="me-name"></h2>
+  <p class="dim" id="me-role"></p>
+  <h3>Change password</h3>
+  <form id="password-form">
+    <label>Current password <input id="old-password" type="password" autocomplete="current-password" required></label>
+    <label>New password <input id="next-password" type="password" autocomplete="new-password" minlength="12" required></label>
+    <p class="dim">At least 12 characters. Your other devices are signed out.</p>
+    <p class="error" role="alert"></p>
+    <div class="row"><button class="go">Change password</button><button type="button" id="sign-out">Sign out</button><button type="button" class="close">Close</button></div>
+  </form>
+</div></dialog>
+
+<dialog id="users"><div class="body">
+  <h2>Accounts</h2>
+  <div id="user-list"></div>
+  <div id="user-link" hidden>
+    <p>Send this link to <b id="link-name"></b> privately. It works once, for 3 days, and lets them choose a password.</p>
+    <input id="link-value" readonly aria-label="Invite link">
+    <button id="copy-link">Copy link</button>
+  </div>
+  <h3 id="user-title">Add an account</h3>
+  <form id="user-form">
+    <label>Name <input id="user-name" maxlength="80" required></label>
+    <label>Email <input id="user-email" type="email" required></label>
+    <label>Role <select id="user-role">
+      <option value="viewer">Viewer: can only look</option>
+      <option value="tech">Technician: can start and stop backups and change times</option>
+      <option value="admin">Administrator: can do everything, including accounts</option>
+    </select></label>
+    <label>Only this client <input id="user-client" list="clients" maxlength="80" placeholder="Leave empty for every client"></label>
+    <label class="tick" id="user-off-row" hidden><input type="checkbox" id="user-off"> Turn this account off</label>
+    <p class="error" role="alert"></p>
+    <div class="row"><button class="go" id="user-save">Make invite link</button><button type="button" id="user-cancel" hidden>Cancel</button><button type="button" class="close">Close</button></div>
+  </form>
+</div></dialog>
+</body>
+</html>

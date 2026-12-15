@@ -1,0 +1,52 @@
+# back-it-UP dashboard
+
+A private website that shows every PC running back-it-UP and can start or stop backups from anywhere.
+It runs on Cloudflare: one Worker and one D1 database.
+
+## Put it online
+
+You need Node.js and a Cloudflare account. In this folder:
+
+1. `npm install`
+2. `npx wrangler login`
+3. `npx wrangler d1 create back-it-up`, then paste the id it prints into `wrangler.jsonc`.
+4. `npx wrangler d1 migrations apply back-it-up --remote`
+5. `npx wrangler deploy`. It prints the dashboard's address.
+6. `npx wrangler secret put SETUP_KEY`. Make up a long key (12 characters or more).
+7. Open the dashboard and use that key to make the first administrator account. After that the key does nothing.
+
+If signing in fails with a "limit exceeded" error, the free Workers plan may be too small for password checking. The paid plan fixes it.
+
+## Accounts
+
+Administrators add people under **Accounts**. Each gets a one-time link to choose their own password.
+
+| Role | May do |
+| --- | --- |
+| Viewer | Look |
+| Technician | Also start and stop backups, change the daily time and how long old versions are kept, and add PCs |
+| Administrator | Also remove PCs, set alerts and manage accounts |
+
+A viewer or technician can be limited to one client. They then see only that client's PCs and cannot add PCs.
+
+Strongly recommended: put Cloudflare Access in front of the site so signing in also needs a second step.
+Protect the whole site, but add a Bypass rule for `/api/enroll` and `/api/sync`, because the PCs use those.
+
+## Add PCs
+
+Press **Add computers** to make a code for a client. On each PC open back-it-UP, press **Dashboard...** and enter the
+address and code. To do it from a script: `"back-it-UP.exe" connect https://ADDRESS CODE`
+
+## What the dashboard can do to a PC
+
+Start or stop a backup, change the daily time, and change how long old versions are kept (at least 7 days).
+It cannot read files, see file names, restore, delete, run programs, or change what is backed up or where to.
+The PC enforces this list itself, whatever the website sends.
+
+PCs check in once a minute, and every 10 seconds during a backup. They can only be managed while someone is signed
+in to Windows and back-it-UP is open or in the tray. Daily backups report in either way.
+
+## Try it locally
+
+Put `SETUP_KEY="some-long-key"` in a file named `.dev.vars`, then run
+`npx wrangler d1 migrations apply back-it-up --local` and `npx wrangler dev`.

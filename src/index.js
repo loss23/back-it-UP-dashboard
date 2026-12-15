@@ -1,0 +1,544 @@
+// back-it-UP dashboard: agents report here and pick up a small, fixed set of commands.
+// There is deliberately no command to read files, restore, change what or where a PC backs up,
+// or run anything else, so a stolen dashboard account cannot be used to take over a computer.
+
+const MIN = 60, HOUR = 3600, DAY = 86400;
+const SESSION_SECONDS = 12 * HOUR;
+const KINDS = ["run", "stop", "schedule", "keep_days"];
+const DEFAULTS = { overdue_hours: "48", webhook: "", alert_failed: "1", alert_overdue: "1" };
+
+class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+const now = () => Math.floor(Date.now() / 1000);
+const text = (value, max) => String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max);
+const count = (value, max = Number.MAX_SAFE_INTEGER) => {
+  const n = Math.floor(Number(value));
+  return Number.isFinite(n) ? Math.min(Math.max(n, 0), max) : 0;
+};
+
+function json(data, status = 200, headers = {}) {
+  return new Response(JSON.stringify(data), {
+    status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", ...headers },
+  });
+}
+
+async function readJson(request, limit = 64 * 1024) {
+  if (!(request.headers.get("Content-Type") ?? "").startsWith("application/json")) throw new HttpError(415, "Send JSON.");
+  const parts = [];
+  let size = 0;
+  for await (const chunk of request.body ?? []) {
+    size += chunk.byteLength;
+    if (size > limit) throw new HttpError(413, "That is too much data.");
+    parts.push(chunk);
+  }
+  try {
+    const data = JSON.parse(await new Blob(parts).text());
+    if (data && typeof data === "object" && !Array.isArray(data)) return data;
+  } catch { /* handled below */ }
+  throw new HttpError(400, "That was not valid JSON.");
+}
+
+async function sha256(value) {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function secretToken() {
+  return btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
+    .replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+
+async function sameSecret(a, b) {
+  const encode = new TextEncoder();
+  const [x, y] = await Promise.all([a, b].map((v) => crypto.subtle.digest("SHA-256", encode.encode(v))));
+  return crypto.subtle.timingSafeEqual(x, y);
+}
+
+// ---------------------------------------------------------------- guessing limits
+
+async function checkGuesses(env, who, allowed) {
+  const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM attempts WHERE who = ? AND at > ?")
+    .bind(who, now() - 15 * MIN).first();
+  if (row.n >= allowed) throw new HttpError(429, "Too many tries. Wait 15 minutes and try again.");
+}
+const noteGuess = (env, who) => env.DB.prepare("INSERT INTO attempts (who, at) VALUES (?, ?)").bind(who, now()).run();
+const caller = (request) => request.headers.get("CF-Connecting-IP") ?? "unknown";
+
+// ---------------------------------------------------------------- settings and alerts
+
+async function getSettings(env) {
+  const { results } = await env.DB.prepare("SELECT key, value FROM settings").all();
+  return { ...DEFAULTS, ...Object.fromEntries(results.map((r) => [r.key, r.value])) };
+}
+
+async function notify(settings, level, title, facts) {
+  if (!settings.webhook) return;
+  const host = new URL(settings.webhook).hostname;
+  const at = (...domains) => domains.some((d) => host === d || host.endsWith("." + d));
+  const lines = facts.map(([k, v]) => `${k}: ${v}`);
+  let body;
+  if (at("discord.com", "discordapp.com")) {
+    body = { content: [`**${title}**`, ...lines].join("\n").slice(0, 1900), allowed_mentions: { parse: [] } };
+  } else if (at("office.com", "logic.azure.com", "powerplatform.com", "powerautomate.com")) {
+    body = { type: "message", attachments: [{ contentType: "application/vnd.microsoft.card.adaptive", contentUrl: null, content: {
+      $schema: "http://adaptivecards.io/schemas/adaptive-card.json", type: "AdaptiveCard", version: "1.2", body: [
+        { type: "TextBlock", text: title, weight: "Bolder", size: "Medium", color: level, wrap: true },
+        { type: "FactSet", facts: facts.map(([k, v]) => ({ title: k, value: String(v) })) }] } }] };
+  } else {
+    const safe = [title, ...lines].join("\n");
+    body = { text: at("slack.com") ? safe.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;") : safe };
+  }
+  const response = await fetch(settings.webhook, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), redirect: "manual",
+    signal: AbortSignal.timeout(10_000),
+  });
+  await response.body?.cancel();
+  if (!response.ok) throw new Error(`the chat link answered ${response.status}`);
+}
+
+async function quietly(work, what) {
+  try { await work; } catch (error) {
+    console.error(JSON.stringify({ message: what + " failed", error: String(error?.message ?? error) }));
+  }
+}
+
+// ---------------------------------------------------------------- agents
+
+async function enroll(request, env) {
+  const who = "enroll:" + caller(request);
+  await checkGuesses(env, who, 20);
+  const body = await readJson(request);
+  const code = text(body.code, 40).toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const row = await env.DB.prepare("SELECT id, client FROM codes WHERE code_hash = ? AND expires > ?")
+    .bind(await sha256(code), now()).first();
+  if (!row) {
+    await noteGuess(env, who);
+    throw new HttpError(403, "That code is wrong or has expired. Make a new one in the dashboard.");
+  }
+  const id = crypto.randomUUID(), token = secretToken(), t = now();
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO devices (id, token_hash, name, client, os, version, created, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .bind(id, await sha256(token), text(body.name, 80) || "Unnamed PC", row.client, text(body.os, 80), text(body.version, 20), t, t),
+    env.DB.prepare("UPDATE codes SET uses = uses + 1 WHERE id = ?").bind(row.id),
+  ]);
+  return json({ device_id: id, token, client: row.client });
+}
+
+function cleanInfo(info) {
+  if (!info || typeof info !== "object") return null;
+  return JSON.stringify({
+    sources: (Array.isArray(info.sources) ? info.sources : []).slice(0, 30).map((s) => text(s, 260)),
+    dest: text(info.dest, 260), keep_days: count(info.keep_days, 3650), schedule: text(info.schedule, 10),
+    excludes: count(info.excludes, 10000), free: info.free == null ? null : count(info.free), admin: Boolean(info.admin),
+  });
+}
+
+async function sync(request, env, ctx) {
+  const token = (request.headers.get("Authorization") ?? "").replace(/^Bearer /, "");
+  const device = token && await env.DB.prepare("SELECT id, name, client FROM devices WHERE token_hash = ?").bind(await sha256(token)).first();
+  if (!device) throw new HttpError(401, "This computer is not connected to the dashboard any more.");
+  const body = await readJson(request), t = now(), work = [];
+
+  const info = cleanInfo(body.info);
+  const running = body.state === "running", known = running || body.state === "idle";
+  work.push(env.DB.prepare(`UPDATE devices SET last_seen = ?, version = ?, os = ?, info = COALESCE(?, info),
+      state = COALESCE(?, state), progress = COALESCE(?, progress) WHERE id = ?`)
+    .bind(t, text(body.version, 20), text(body.os, 80), info, known ? body.state : null, known ? count(running ? body.progress : 0, 100) : null, device.id));
+
+  const jobs = (Array.isArray(body.jobs) ? body.jobs : []).slice(0, 50).filter((j) => j && /^[0-9a-f-]{36}$/.test(j.id) && ["ok", "skipped", "failed"].includes(j.status));
+  const firstJob = work.length;
+  for (const j of jobs) {
+    // Agents send how long ago a backup ended, so a PC with a wrong clock cannot confuse the history.
+    work.push(env.DB.prepare(`INSERT OR IGNORE INTO jobs (id, device_id, finished, status, reason, copied, bytes, skipped, online_only, seconds)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(j.id, device.id, t - count(j.age, 60 * DAY), j.status, text(j.reason, 300), count(j.copied), count(j.bytes), count(j.skipped), count(j.online_only), count(j.seconds)));
+  }
+  for (const r of (Array.isArray(body.results) ? body.results : []).slice(0, 20)) {
+    work.push(env.DB.prepare("UPDATE commands SET status = ?, message = ? WHERE id = ? AND device_id = ? AND status = 'sent'")
+      .bind(r?.ok ? "done" : "failed", text(r?.message, 200), text(r?.id, 40), device.id));
+  }
+  if (jobs.some((j) => j.status !== "failed")) work.push(env.DB.prepare("UPDATE devices SET overdue_alerted = 0 WHERE id = ?").bind(device.id));
+  const outcome = await env.DB.batch(work);
+
+  const fresh = jobs.filter((j, i) => outcome[firstJob + i].meta.changes && j.status === "failed");
+  if (fresh.length) {
+    const settings = await getSettings(env);
+    if (settings.alert_failed === "1") {
+      const last = fresh.at(-1);
+      ctx.waitUntil(quietly(notify(settings, "Attention", `Backup FAILED: ${device.name}`,
+        [["Client", device.client], ["Computer", device.name], ["Reason", text(last.reason, 300) || "Not given"]]), "failure alert"));
+    }
+  }
+
+  const can = (Array.isArray(body.can) ? body.can : []).filter((k) => KINDS.includes(k));
+  let commands = [];
+  if (can.length) {
+    const { results } = await env.DB.prepare(`UPDATE commands SET status = 'sent' WHERE device_id = ? AND status = 'pending'
+        AND created > CASE kind WHEN 'stop' THEN ? ELSE ? END AND kind IN (${can.map(() => "?").join(",")}) RETURNING id, kind, args, created`)
+      .bind(device.id, t - 10 * MIN, t - DAY, ...can).all();
+    commands = results.sort((a, b) => a.created - b.created).map((c) => ({ id: c.id, kind: c.kind, args: JSON.parse(c.args) }));
+  }
+  return json({ commands, client: device.client, name: device.name });
+}
+
+// ---------------------------------------------------------------- people
+
+const sessionToken = (request) => /(?:^|;\s*)session=([\w-]{20,100})/.exec(request.headers.get("Cookie") ?? "")?.[1];
+const cookie = (request, value, age) =>
+  `session=${value}; Path=/api; HttpOnly; SameSite=Strict; Max-Age=${age}${new URL(request.url).protocol === "https:" ? "; Secure" : ""}`;
+
+// Passwords are stored as salted PBKDF2. 100,000 rounds is the most Workers allows.
+const ROUNDS = 100_000;
+const hex = (bytes) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+async function hashPassword(password, salt = hex(crypto.getRandomValues(new Uint8Array(16))), rounds = ROUNDS) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password.normalize("NFKC")), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: new TextEncoder().encode(salt), iterations: rounds }, key, 256);
+  return `${rounds}$${salt}$${hex(bits)}`;
+}
+async function passwordMatches(password, stored) {
+  const [rounds, salt] = (stored || `${ROUNDS}$no-such-account$`).split("$");
+  const same = await sameSecret(await hashPassword(password, salt, Number(rounds)), stored || "");
+  return same && Boolean(stored);
+}
+function newPassword(value) {
+  const password = typeof value === "string" ? value : "";
+  if (password.length < 12) throw new HttpError(400, "Use at least 12 characters. A few unrelated words work well.");
+  if (password.length > 200) throw new HttpError(400, "That password is too long.");
+  return password;
+}
+function emailAddress(value) {
+  const email = text(value, 200).toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new HttpError(400, "Check the email address.");
+  return email;
+}
+
+async function startSession(request, env, userId) {
+  const token = secretToken();
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO sessions (token_hash, user_id, expires) VALUES (?, ?, ?)").bind(await sha256(token), userId, now() + SESSION_SECONDS),
+    env.DB.prepare("UPDATE users SET last_login = ? WHERE id = ?").bind(now(), userId),
+  ]);
+  return json({ ok: true }, 200, { "Set-Cookie": cookie(request, token, SESSION_SECONDS) });
+}
+
+const needsSetup = async (env) => !(await env.DB.prepare("SELECT 1 FROM users LIMIT 1").first());
+
+/** The first administrator, made once with the SETUP_KEY secret. */
+async function setup(request, env) {
+  if (!(await needsSetup(env))) throw new HttpError(403, "The dashboard is already set up. Ask an administrator for an account.");
+  if ((env.SETUP_KEY ?? "").length < 12) throw new HttpError(503, "Set the SETUP_KEY secret to at least 12 characters first. See the README.");
+  const who = "setup:" + caller(request);
+  await checkGuesses(env, who, 8);
+  const body = await readJson(request, 4096);
+  if (!(await sameSecret(String(body.key ?? ""), env.SETUP_KEY))) {
+    await noteGuess(env, who);
+    throw new HttpError(403, "That setup key is wrong.");
+  }
+  const id = crypto.randomUUID(), email = emailAddress(body.email), name = text(body.name, 80) || email;
+  const made = await env.DB.prepare(`INSERT INTO users (id, email, name, role, password, created)
+      SELECT ?, ?, ?, 'admin', ?, ? WHERE NOT EXISTS (SELECT 1 FROM users)`)
+    .bind(id, email, name, await hashPassword(newPassword(body.password)), now()).run();
+  if (!made.meta.changes) throw new HttpError(403, "The dashboard is already set up.");
+  return startSession(request, env, id);
+}
+
+async function login(request, env) {
+  const body = await readJson(request, 4096);
+  const email = text(body.email, 200).toLowerCase();
+  const buckets = [["login:" + caller(request), 20], ["login:" + await sha256(email), 8]];
+  for (const [who, allowed] of buckets) await checkGuesses(env, who, allowed);
+  const user = await env.DB.prepare("SELECT id, password, disabled FROM users WHERE email = ?").bind(email).first();
+  // The same work and the same answer whether or not the account exists.
+  if (!(await passwordMatches(String(body.password ?? "").slice(0, 200), user?.password)) || user.disabled) {
+    for (const [who] of buckets) await noteGuess(env, who);
+    throw new HttpError(403, "Wrong email or password.");
+  }
+  return startSession(request, env, user.id);
+}
+
+/** Someone opening their invite or reset link chooses a password. Each link works once. */
+async function acceptInvite(request, env) {
+  const who = "invite:" + caller(request);
+  await checkGuesses(env, who, 20);
+  const body = await readJson(request, 4096), password = newPassword(body.password);
+  const row = await env.DB.prepare(`DELETE FROM invites WHERE token_hash = ? AND expires > ?
+      AND user_id IN (SELECT id FROM users WHERE disabled = 0) RETURNING user_id`).bind(await sha256(String(body.token ?? "")), now()).first();
+  if (!row) {
+    await noteGuess(env, who);
+    throw new HttpError(403, "This link has expired or was already used. Ask an administrator for a new one.");
+  }
+  await env.DB.batch([
+    env.DB.prepare("UPDATE users SET password = ? WHERE id = ?").bind(await hashPassword(password), row.user_id),
+    env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(row.user_id),
+  ]);
+  return startSession(request, env, row.user_id);
+}
+
+async function requirePerson(request, env) {
+  const token = sessionToken(request);
+  const user = token && await env.DB.prepare(`SELECT u.id, u.email, u.name, u.role, u.client FROM sessions s JOIN users u ON u.id = s.user_id
+      WHERE s.token_hash = ? AND s.expires > ? AND u.disabled = 0`).bind(await sha256(token), now()).first();
+  if (!user) throw new HttpError(401, "Sign in first.");
+  return user;
+}
+
+// What each kind of account may do. An account tied to one client never sees the others.
+const may = {
+  control: (user) => user.role !== "viewer",
+  organise: (user) => user.role === "admin" || user.role === "tech" && !user.client, // codes, names, clients
+  administer: (user) => user.role === "admin",
+};
+function need(user, what) {
+  if (!may[what](user)) throw new HttpError(403, "Your account is not allowed to do that.");
+}
+
+async function changePassword(request, env, user) {
+  const who = "password:" + user.id;
+  await checkGuesses(env, who, 8);
+  const body = await readJson(request, 4096), next = newPassword(body.next);
+  const { password } = await env.DB.prepare("SELECT password FROM users WHERE id = ?").bind(user.id).first();
+  if (!(await passwordMatches(String(body.current ?? "").slice(0, 200), password))) {
+    await noteGuess(env, who);
+    throw new HttpError(403, "Your current password is wrong.");
+  }
+  await env.DB.batch([
+    env.DB.prepare("UPDATE users SET password = ? WHERE id = ?").bind(await hashPassword(next), user.id),
+    env.DB.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?").bind(user.id, await sha256(sessionToken(request))),
+  ]);
+  return json({ ok: true });
+}
+
+function accountFields(body) {
+  const role = body.role, client = text(body.client, 80), name = text(body.name, 80);
+  if (!["admin", "tech", "viewer"].includes(role)) throw new HttpError(400, "Choose what the account may do.");
+  if (!name) throw new HttpError(400, "Give the account a name.");
+  if (role === "admin" && client) throw new HttpError(400, "Administrators always see every client. Choose another role, or leave the client empty.");
+  return { role, client, name };
+}
+
+async function makeLink(env, userId) {
+  const token = secretToken();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM invites WHERE user_id = ?").bind(userId),
+    env.DB.prepare("INSERT INTO invites (token_hash, user_id, expires) VALUES (?, ?, ?)").bind(await sha256(token), userId, now() + 3 * DAY),
+  ]);
+  return token;
+}
+
+async function usersRoute(request, env, me, id, action) {
+  if (request.method === "GET" && !id) {
+    const { results } = await env.DB.prepare(`SELECT id, email, name, role, client, disabled, last_login, password != '' AS ready
+        FROM users ORDER BY name COLLATE NOCASE`).all();
+    return json({ now: now(), users: results });
+  }
+  if (request.method === "POST" && !id) {
+    const body = await readJson(request), email = emailAddress(body.email), { role, client, name } = accountFields(body);
+    const made = await env.DB.prepare("INSERT INTO users (id, email, name, role, client, created) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (email) DO NOTHING RETURNING id")
+      .bind(crypto.randomUUID(), email, name, role, client, now()).first();
+    if (!made) throw new HttpError(409, "There is already an account with that email.");
+    return json({ token: await makeLink(env, made.id), name });
+  }
+  const user = id && await env.DB.prepare("SELECT id, name, disabled FROM users WHERE id = ?").bind(id).first();
+  if (!user) throw new HttpError(404, "That account no longer exists.");
+  if (request.method === "POST" && action === "link") {
+    if (user.disabled) throw new HttpError(400, "Turn the account back on first.");
+    return json({ token: await makeLink(env, id), name: user.name });
+  }
+  // Nobody can lock themselves out, so there is always at least one working administrator.
+  if (id === me.id) throw new HttpError(400, "You cannot change your own role or remove yourself. Ask another administrator.");
+  if (request.method === "PATCH" && !action) {
+    const body = await readJson(request), { role, client, name } = accountFields(body), off = body.disabled ? 1 : 0;
+    await env.DB.batch([
+      env.DB.prepare("UPDATE users SET role = ?, client = ?, name = ?, disabled = ? WHERE id = ?").bind(role, client, name, off, id),
+      ...(off ? ["DELETE FROM sessions WHERE user_id = ?", "DELETE FROM invites WHERE user_id = ?"].map((sql) => env.DB.prepare(sql).bind(id)) : []),
+    ]);
+    return json({ ok: true });
+  }
+  if (request.method === "DELETE" && !action) {
+    await env.DB.batch(["DELETE FROM sessions WHERE user_id = ?", "DELETE FROM invites WHERE user_id = ?", "DELETE FROM users WHERE id = ?"]
+      .map((sql) => env.DB.prepare(sql).bind(id)));
+    return json({ ok: true });
+  }
+  throw new HttpError(405, "Not allowed.");
+}
+
+async function overview(env, user) {
+  const t = now();
+  const [settings, devices, recent] = await Promise.all([
+    getSettings(env),
+    env.DB.prepare(`SELECT d.id, d.name, d.client, d.os, d.version, d.info, d.state, d.progress, d.created, d.last_seen,
+        (SELECT MAX(finished) FROM jobs WHERE device_id = d.id AND status != 'failed') AS last_good,
+        (SELECT json_object('status', status, 'reason', reason, 'finished', finished, 'skipped', skipped)
+           FROM jobs WHERE device_id = d.id ORDER BY finished DESC, rowid DESC LIMIT 1) AS last_job,
+        (SELECT COUNT(*) FROM commands WHERE device_id = d.id AND status = 'pending' AND kind = 'run' AND created > ?1) AS waiting
+      FROM devices d WHERE ?2 = '' OR d.client = ?2 ORDER BY d.client COLLATE NOCASE, d.name COLLATE NOCASE`).bind(t - DAY, user.client).all(),
+    env.DB.prepare(`SELECT device_id AS d, finished AS f, status AS s FROM jobs WHERE finished > ?1
+      AND (?2 = '' OR device_id IN (SELECT id FROM devices WHERE client = ?2)) ORDER BY finished LIMIT 50000`).bind(t - 15 * DAY, user.client).all(),
+  ]);
+  return json({
+    me: { name: user.name, email: user.email, role: user.role, client: user.client, control: may.control(user), organise: may.organise(user), administer: may.administer(user) },
+    now: t, overdue_hours: Number(settings.overdue_hours), recent: recent.results,
+    devices: devices.results.map((d) => ({ ...d, info: JSON.parse(d.info), last_job: d.last_job && JSON.parse(d.last_job) })),
+  });
+}
+
+async function deviceRoute(request, env, user, id, action) {
+  const device = await env.DB.prepare("SELECT id FROM devices WHERE id = ?1 AND (?2 = '' OR client = ?2)").bind(id, user.client).first();
+  if (!device) throw new HttpError(404, "That computer is no longer in the dashboard.");
+  if (request.method === "GET" && !action) {
+    const [jobs, commands] = await env.DB.batch([
+      env.DB.prepare("SELECT finished, status, reason, copied, bytes, skipped, online_only, seconds FROM jobs WHERE device_id = ? ORDER BY finished DESC, rowid DESC LIMIT 30").bind(id),
+      env.DB.prepare("SELECT id, kind, args, created, status, message, who FROM commands WHERE device_id = ? ORDER BY created DESC LIMIT 8").bind(id),
+    ]);
+    return json({ now: now(), jobs: jobs.results, commands: commands.results.map((c) => ({ ...c, args: JSON.parse(c.args) })) });
+  }
+  if (request.method === "DELETE" && !action) {
+    need(user, "administer");
+    await env.DB.batch(["DELETE FROM jobs WHERE device_id = ?", "DELETE FROM commands WHERE device_id = ?", "DELETE FROM devices WHERE id = ?"]
+      .map((sql) => env.DB.prepare(sql).bind(id)));
+    return json({ ok: true });
+  }
+  if (request.method === "PATCH" && !action) {
+    need(user, "organise");
+    const body = await readJson(request), name = text(body.name, 80), client = text(body.client, 80);
+    if (!name || !client) throw new HttpError(400, "Give the computer a name and a client.");
+    await env.DB.prepare("UPDATE devices SET name = ?, client = ? WHERE id = ?").bind(name, client, id).run();
+    return json({ ok: true });
+  }
+  if (request.method === "POST" && action === "command") {
+    need(user, "control");
+    const body = await readJson(request);
+    let args = {};
+    if (!KINDS.includes(body.kind)) throw new HttpError(400, "Unknown command.");
+    if (body.kind === "schedule") {
+      if (body.time !== "off" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(body.time)) throw new HttpError(400, "Give the time as HH:MM.");
+      args = { time: body.time };
+    }
+    if (body.kind === "keep_days") {
+      const days = Number(body.days);
+      if (!Number.isInteger(days) || days !== 0 && days < 7 || days > 3650) throw new HttpError(400, "Keep old versions for at least 7 days, or 0 for ever.");
+      args = { days };
+    }
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM commands WHERE device_id = ? AND kind = ? AND status = 'pending'").bind(id, body.kind),
+      env.DB.prepare("INSERT INTO commands (id, device_id, kind, args, created, who) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(crypto.randomUUID(), id, body.kind, JSON.stringify(args), now(), user.name),
+    ]);
+    return json({ ok: true });
+  }
+  throw new HttpError(405, "Not allowed.");
+}
+
+async function codesRoute(request, env, id) {
+  if (request.method === "GET") {
+    const { results } = await env.DB.prepare("SELECT id, client, expires, uses FROM codes WHERE expires > ? ORDER BY created DESC").bind(now()).all();
+    return json({ now: now(), codes: results });
+  }
+  if (request.method === "DELETE" && id) {
+    await env.DB.prepare("DELETE FROM codes WHERE id = ?").bind(id).run();
+    return json({ ok: true });
+  }
+  if (request.method === "POST") {
+    const client = text((await readJson(request)).client, 80);
+    if (!client) throw new HttpError(400, "Say which client these computers belong to.");
+    const letters = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32 letters, none easily confused
+    const raw = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => letters[b & 31]).join("");
+    await env.DB.prepare("INSERT INTO codes (id, code_hash, client, created, expires) VALUES (?, ?, ?, ?, ?)")
+      .bind(crypto.randomUUID(), await sha256(raw), client, now(), now() + 7 * DAY).run();
+    return json({ code: raw.match(/.{4}/g).join("-"), client });
+  }
+  throw new HttpError(405, "Not allowed.");
+}
+
+async function settingsRoute(request, env) {
+  if (request.method === "GET") {
+    const s = await getSettings(env);
+    return json({ overdue_hours: Number(s.overdue_hours), alert_failed: s.alert_failed === "1", alert_overdue: s.alert_overdue === "1",
+      webhook_host: s.webhook ? new URL(s.webhook).hostname : "" }); // never send the link itself back
+  }
+  if (request.method !== "PUT") throw new HttpError(405, "Not allowed.");
+  const body = await readJson(request), hours = Number(body.overdue_hours);
+  if (!Number.isInteger(hours) || hours < 6 || hours > 24 * 60) throw new HttpError(400, "Choose between 6 hours and 60 days.");
+  const values = { overdue_hours: String(hours), alert_failed: body.alert_failed ? "1" : "0", alert_overdue: body.alert_overdue ? "1" : "0" };
+  if (typeof body.webhook === "string") {
+    const link = body.webhook.trim();
+    if (link && !(URL.canParse(link) && new URL(link).protocol === "https:")) throw new HttpError(400, "The chat link should start with https://");
+    values.webhook = link;
+  }
+  if (body.test) {
+    try {
+      await notify({ ...(await getSettings(env)), ...values }, "Good", "back-it-UP dashboard: test alert", [["Result", "Alerts are working."]]);
+    } catch (error) { throw new HttpError(502, "The test was not delivered: " + error.message); }
+  }
+  await env.DB.batch(Object.entries(values).map(([k, v]) =>
+    env.DB.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").bind(k, v)));
+  return json({ ok: true });
+}
+
+// ---------------------------------------------------------------- every 15 minutes
+
+async function housekeeping(env) {
+  const t = now(), settings = await getSettings(env);
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM sessions WHERE expires < ?").bind(t),
+    env.DB.prepare("DELETE FROM invites WHERE expires < ?").bind(t),
+    env.DB.prepare("DELETE FROM attempts WHERE at < ?").bind(t - HOUR),
+    env.DB.prepare("DELETE FROM codes WHERE expires < ?").bind(t),
+    env.DB.prepare("DELETE FROM jobs WHERE finished < ?").bind(t - 400 * DAY),
+    env.DB.prepare("UPDATE commands SET status = 'expired' WHERE status = 'pending' AND created < CASE kind WHEN 'stop' THEN ? ELSE ? END").bind(t - 10 * MIN, t - DAY),
+    env.DB.prepare("DELETE FROM commands WHERE created < ?").bind(t - 90 * DAY),
+  ]);
+  if (settings.alert_overdue !== "1" || !settings.webhook) return;
+  const { results } = await env.DB.prepare(`SELECT id, name, client, good FROM (SELECT d.id, d.name, d.client, d.created, d.overdue_alerted,
+      (SELECT MAX(finished) FROM jobs WHERE device_id = d.id AND status != 'failed') AS good FROM devices d)
+      WHERE overdue_alerted = 0 AND COALESCE(good, created) < ? ORDER BY client, name LIMIT 100`)
+    .bind(t - Number(settings.overdue_hours) * HOUR).all();
+  if (!results.length) return;
+  const facts = results.slice(0, 20).map((d) => [`${d.client} / ${d.name}`, d.good ? `last good backup ${Math.floor((t - d.good) / HOUR)} hours ago` : "never backed up"]);
+  if (results.length > 20) facts.push(["And", `${results.length - 20} more`]);
+  await notify(settings, "Warning", `${results.length} computer${results.length === 1 ? " is" : "s are"} overdue for a backup`, facts);
+  // Marked only after the message went out, so a failed delivery is tried again.
+  await env.DB.batch(results.map((d) => env.DB.prepare("UPDATE devices SET overdue_alerted = 1 WHERE id = ?").bind(d.id)));
+}
+
+async function route(request, env, ctx) {
+  const url = new URL(request.url), [, , area, id, action] = url.pathname.split("/");
+  const is = (method, path) => request.method === method && url.pathname === path;
+  if (is("POST", "/api/enroll")) return enroll(request, env);
+  if (is("POST", "/api/sync")) return sync(request, env, ctx);
+
+  // Everything below is for people in a browser.
+  if (request.method !== "GET" && request.headers.get("Origin") !== url.origin) throw new HttpError(403, "Wrong origin.");
+  if (is("GET", "/api/start")) return json({ setup: await needsSetup(env) });
+  if (is("POST", "/api/setup")) return setup(request, env);
+  if (is("POST", "/api/login")) return login(request, env);
+  if (is("POST", "/api/invite")) return acceptInvite(request, env);
+  const user = await requirePerson(request, env);
+  if (is("POST", "/api/logout")) {
+    await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(await sha256(sessionToken(request))).run();
+    return json({ ok: true }, 200, { "Set-Cookie": cookie(request, "", 0) });
+  }
+  if (is("GET", "/api/overview")) return overview(env, user);
+  if (area === "devices" && id) return deviceRoute(request, env, user, id, action);
+  if (is("POST", "/api/password")) return changePassword(request, env, user);
+  if (area === "codes") { need(user, "organise"); return codesRoute(request, env, id); }
+  if (url.pathname === "/api/settings") { need(user, "administer"); return settingsRoute(request, env); }
+  if (area === "users") { need(user, "administer"); return usersRoute(request, env, user, id, action); }
+  throw new HttpError(404, "Not found.");
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    try {
+      return await route(request, env, ctx);
+    } catch (error) {
+      if (error instanceof HttpError) return json({ error: error.message }, error.status);
+      console.error(JSON.stringify({ message: "request failed", path: new URL(request.url).pathname, error: String(error?.stack ?? error) }));
+      return json({ error: "Something went wrong on the server." }, 500);
+    }
+  },
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(quietly(housekeeping(env), "housekeeping"));
+  },
+};
