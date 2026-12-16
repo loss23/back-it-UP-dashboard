@@ -19,6 +19,7 @@ jobs:
           pip install --quiet pyinstaller==6.22.3 pystray==0.19.5 pillow cryptography
           choco install nsis --no-progress --limit-output | Select-Object -Last 2
       - name: Logic
+        timeout-minutes: 8
         run: |
           $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
           python tests/test_update.py; python tests/test_ransomware.py; python tests/test_service.py; python tests/test_snapshot_windows.py

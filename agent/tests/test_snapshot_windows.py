@@ -19,6 +19,13 @@ p.Snapshots.possible = staticmethod(lambda: False); os.utime(S + "\\plain.txt");
 # a crash leaves one behind; the next start removes that one only
 p.Snapshots.possible = staticmethod(lambda: True); s = p.Snapshots(print); s.of(S); assert count() == before + 1; p.Snapshots.forget_old(); assert count() == before
 k.CloseHandle(ctypes.c_void_p(h))
+# Windows stalls right after making one: it is removed and the backup goes on without it
+real, notes = p.subprocess.run, []
+def stall(args, **kw):
+    out = real(args, **kw)
+    if "timeout" in kw and '"DeviceObject"' in (out.stdout or ""): raise p.subprocess.TimeoutExpired(args, 1, output=out.stdout)
+    return out
+p.subprocess.run = stall; s = p.Snapshots(notes.append); assert s.of(S) is None and "too long" in notes[0]; p.subprocess.run = real; assert count() == before, count()
 # the daily task for a copy run by hand
 p.save_json(p.SETTINGS, {"dest": D, "sources": [S]}); print(p.schedule("03:30")); q = "(Get-ScheduledTask -TaskName 'PC Backup').Triggers[0].StartBoundary"
 assert "03:30" in p.powershell(q); p.schedule("off"); assert "PC Backup" not in p.powershell("Get-ScheduledTask | Select-Object -ExpandProperty TaskName")

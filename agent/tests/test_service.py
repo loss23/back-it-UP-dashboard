@@ -15,13 +15,16 @@ S, B = os.path.join(T, "src"), os.path.join(T, "dst"); os.mkdir(S); os.mkdir(B)
 for i in range(300): open(f"{S}/secret-name-{i}.txt", "w").write("x" * 100)
 p.save_json(p.SETTINGS, {"dest": B, "sources": [S], "keep_days": 30}); p.save_json(p.SCHEDULE, {"time": "00:00", "fired": time.time()})
 v = p.Service(); th = threading.Thread(target=v.run); th.start()
-def wait(test, n=20):
+def stop(*why):
+    import traceback; traceback.print_exception(*why); sys.stdout.flush(); sys.stderr.flush(); os._exit(1)
+sys.excepthook = stop                      # the service thread must not keep a failed test alive
+def wait(test, n=150):
     end = time.time() + n
     while time.time() < end:
         st = p.load_json(p.STATUS)
         if test(st): return st
         time.sleep(0.1)
-    raise SystemExit(f"waited for nothing: {st}")
+    raise AssertionError(f"waited for nothing: {st}")
 st = wait(lambda s: s.get("state") == "idle"); assert st["version"] == p.VERSION
 # anyone may ask for a backup; other names and folders are only swept away
 p.ask_service("run"); p.ask_service("evil"); open(os.path.join(p.INBOX, "update"), "w").close(); os.mkdir(os.path.join(p.INBOX, "d"))

@@ -298,6 +298,19 @@ class Snapshots:
         if re.fullmatch(r"\{[0-9A-Fa-f-]{36}\}", name):
             powershell(f"Get-CimInstance Win32_ShadowCopy -Filter \"ID='{name}'\" | Remove-CimInstance")
 
+    @classmethod
+    def _ask(cls, script):
+        """Make a snapshot. If Windows stalls after making it, do not leave it lying around."""
+        try:
+            return powershell(script).split("\n", 1)[1]
+        except IndexError:
+            raise BackupError("Windows gave no answer")
+        except BackupError as exc:
+            for name in re.findall(r"\{[0-9A-Fa-f-]{36}\}", getattr(exc, "output", "")):
+                with contextlib.suppress(BackupError, OSError):
+                    cls._remove(name)
+            raise
+
     def of(self, source):
         """Where to read a source folder from, or None to read it directly."""
         drive, rest = os.path.splitdrive(os.path.abspath(source))
@@ -307,10 +320,11 @@ class Snapshots:
         if drive not in self.made:
             self.made[drive] = None
             try:
-                answer = json.loads(powershell(
+                answer = json.loads(self._ask(
                     f"$r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create "
                     f"-Arguments @{{Volume='{drive}\\'; Context='ClientAccessible'}}\n"
                     "if ($r.ReturnValue -ne 0) { throw \"code $($r.ReturnValue)\" }\n"
+                    "[Console]::Out.WriteLine($r.ShadowID); [Console]::Out.Flush()\n"
                     "Get-CimInstance Win32_ShadowCopy -Filter \"ID='$($r.ShadowID)'\" | "
                     "Select-Object ID, DeviceObject | ConvertTo-Json -Compress"))
                 self.made[drive] = answer["ID"], answer["DeviceObject"] + "\\"
@@ -897,17 +911,22 @@ OLD_APP = "back-it-UP"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
-def powershell(script):
-    """Runs Windows PowerShell and returns what it printed."""
+def powershell(script, patience=180):
+    """Runs Windows PowerShell and returns what it printed. Gives up after `patience` seconds."""
     script = ("$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\ntry {\n" + script
               + "\n} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }")
     encoded = base64.b64encode(script.encode("utf-16-le")).decode()
     shell = os.path.join(system_folder(), "WindowsPowerShell", "v1.0", "powershell.exe")
     # Module paths from whatever started us (PowerShell 7, say) would make it load the wrong modules.
     clean = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
-    done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, errors="replace", env=clean, creationflags=0x08000000)
+    try:
+        done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, errors="replace", env=clean, creationflags=0x08000000, timeout=patience)
+    except subprocess.TimeoutExpired as exc:
+        late = BackupError("Windows took too long to answer")
+        late.output = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
+        raise late
     if done.returncode:
         lines = [x for x in done.stderr.splitlines() if x.strip()]
         raise BackupError("Windows refused: " + (lines[0].strip()[:200] if lines else "no reason given"))
