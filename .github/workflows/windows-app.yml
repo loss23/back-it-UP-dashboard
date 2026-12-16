@@ -2,7 +2,6 @@ name: Windows app
 on:
   push:
     branches: [main, windows-app]
-    tags: ["v*"]
     paths: ["agent/**", ".github/workflows/windows-app.yml"]
 permissions:
   contents: read
@@ -42,8 +41,8 @@ jobs:
         if: always()
         with: { name: window, path: C:\builds\window.png, if-no-files-found: ignore }
   release:
-    # A tag such as v1.3.0 makes a draft. It goes out once update.json, signed on your own computer, is added.
-    if: startsWith(github.ref, 'refs/tags/v')
+    # A new VERSION on main makes a draft release. Nothing reaches a PC until you sign it and publish it yourself.
+    if: github.ref == 'refs/heads/main'
     needs: test
     runs-on: ubuntu-latest
     permissions: { contents: write }
@@ -51,7 +50,10 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with: { name: setup }
-      - env: { GH_TOKEN: "${{ github.token }}", TAG: "${{ github.ref_name }}", REPO: "${{ github.repository }}" }
+      - env: { GH_TOKEN: "${{ github.token }}", REPO: "${{ github.repository }}", SHA: "${{ github.sha }}" }
         run: |
-          test -f "SmartFox-Den-Setup-${TAG#v}.exe"
-          gh release create "$TAG" --repo "$REPO" --draft --title "SmartFox Den ${TAG#v}" --notes "Windows setup program." "SmartFox-Den-Setup-${TAG#v}.exe"
+          file=$(ls SmartFox-Den-Setup-*.exe); version=${file#SmartFox-Den-Setup-}; version=${version%.exe}
+          state=$(gh release list --repo "$REPO" --limit 100 --json tagName,isDraft --jq ".[] | select(.tagName == \"v$version\") | .isDraft")
+          if [ "$state" = false ]; then echo "$version is already out"; exit 0; fi
+          if [ "$state" = true ]; then gh release delete "v$version" --repo "$REPO" --yes; fi   # an earlier draft of the same version
+          gh release create "v$version" --repo "$REPO" --draft --target "$SHA" --title "SmartFox Den $version" --notes "Windows setup program." "$file"

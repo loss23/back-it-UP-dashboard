@@ -13,8 +13,8 @@ so it works when nobody is signed in and copies files that are open.
 
 ## Put out a new version
 
-1. Change `VERSION` in `smartfox_den.py` and push.
-2. Tag it: `git tag v1.4.0 && git push origin v1.4.0`. GitHub tests it on Windows and makes a **draft** release.
+1. Change `VERSION` in `smartfox_den.py` and push to `main`.
+2. GitHub tests it on Windows and, if everything passes, makes a **draft** release. It takes about 10 minutes.
 3. Download the setup program from the draft and sign it on your own computer:
    `python release.py sign den-signing.key SmartFox-Den-Setup-1.4.0.exe`
 4. Add `update.json` to the draft and publish it. Within 15 minutes the dashboard offers the update.
