@@ -950,7 +950,7 @@ class Restore(Job):
         self.folders, self.file = self.view.find(parts)
         if not self.folders and not self.file:
             raise BackupError(f"{only} is not in the backup.")
-        if contains(show(self.root), to):
+        if contains(show(self.root), show(to)):
             raise BackupError("Restore to a folder outside the backup.")
 
     def target(self):
