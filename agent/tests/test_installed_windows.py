@@ -97,6 +97,30 @@ wait("the user's backup", lambda: len(jobs) > n)
 step("the file that is open was copied, by the service")
 L = f"{T}\\backup\\PC-Backup-{os.environ['COMPUTERNAME']}\\latest\\C\\DenTest\\docs"; assert open(L + "\\mail.pst").read() == "open in Outlook" and len(os.listdir(L)) == 301 and jobs[0]["skipped"] == 0 and jobs[0]["copied"] == 301
 
+step("a restore test ran after the first backup, and another on request")
+t = wait("the first restore test", lambda: (seen.get("info") or {}).get("test")); print("   ", t); assert t["ok"] and t["files"] == 200 and t["compared"] >= 199, t
+assert command("test")["ok"]; wait("the second restore test", lambda: seen["info"]["test"]["id"] != t["id"] and seen["info"]["test"]["ok"])
+wait("the drives to be checked", lambda: os.path.exists(os.path.join(DATA, "private", "disks.json")), 150); print("   ", read("private\\disks.json")); assert read("private\\disks.json")["checked"] >= 1 and seen["info"]["size"] > seen["info"]["free"] > 0
+
+step("look inside and restore an earlier version from the dashboard")
+open(T + "\\docs\\report7.docx", "w").write("spoiled!!"); time.sleep(1.1); backup(); r = command("browse", path="C/DenTest/docs"); d = r["data"]; assert len(d["items"]) == 301 and len(d["points"]) >= 2, d
+assert command("restore", path="C/DenTest/docs", when=d["points"][1])["ok"]; r = wait("the restore", lambda: seen["info"].get("restore")); print("   ", r)
+assert r["status"] == "ok" and r["files"] == 301 and r["to"].startswith("C:\\Restored files ") and open(r["to"] + "\\docs\\report7.docx").read() == "report 7" and open(T + "\\docs\\report7.docx").read() == "spoiled!!"
+assert not command("restore", path="..")["ok"] and not command("browse", path="C/../../logs")["ok"]
+os.makedirs("C:\\Users\\den-user", exist_ok=True); mine = "C:\\Users\\den-user\\papers"; subprocess.run(["powershell", "-NoProfile", "-Command", run_as.replace("den-test.ps1", "none.ps1")], capture_output=True)
+os.makedirs(mine, exist_ok=True); open(mine + "\\will.txt", "w").write("my papers"); p.save_json(os.path.join(DATA, "settings.json"), {"dest": T + "\\backup", "sources": [T + "\\docs", mine], "keep_days": 30}); backup()
+first = r["id"]; command("restore", path="C/Users/den-user/papers"); m = wait("their restore", lambda: seen["info"]["restore"]["id"] != first and seen["info"]["restore"]); assert m["status"] == "ok", m
+open("C:\\Users\\Public\\den-test.ps1", "w").write(f"""
+$ErrorActionPreference = 'Stop'; $r = @{{}}
+function Try-It($n, $b) {{ try {{ & $b | Out-Null; $r[$n] = 'yes' }} catch {{ $r[$n] = 'no' }} }}
+Try-It 'read my own' {{ if ((Get-Content '{m["to"]}\\papers\\will.txt') -ne 'my papers') {{ throw 'x' }} }}
+Try-It 'write there' {{ Set-Content '{m["to"]}\\papers\\x.txt' 'x' }}
+Try-It 'read other files' {{ Get-ChildItem '{r["to"]}\\docs' }}
+$r | ConvertTo-Json | Set-Content 'C:\\Users\\Public\\den-result.json'
+"""); os.remove("C:\\Users\\Public\\den-result.json"); subprocess.run(["powershell", "-NoProfile", "-Command", run_as], check=True)
+got = json.load(open("C:\\Users\\Public\\den-result.json", encoding="utf-8-sig")); print("   ", got); assert got == {"read my own": "yes", "write there": "no", "read other files": "no"}, got
+p.save_json(os.path.join(DATA, "settings.json"), {"dest": T + "\\backup", "sources": [T + "\\docs"], "keep_days": 30})
+
 step("daily time, missed while off"); n = len(jobs); assert command("schedule", time="00:01")["ok"]
 f = os.path.join(DATA, "schedule.json"); p.save_json(f, {"time": "00:01", "fired": time.time() - 3 * 86400}); wait("the missed backup", lambda: len(jobs) > n)
 

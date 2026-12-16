@@ -54,7 +54,7 @@ CHUNK = 4 * 1024 * 1024
 SPARE_BYTES = 500 * 1024 * 1024       # always leave this much free on the destination
 MTIME_SLACK = 2.0                     # FAT/exFAT drives store times in 2-second steps
 APP = "SmartFox Den"
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 COMPANY = "SmartFox Solutions"
 PLACE = "Decatur, Alabama"
 PHONE, EMAIL, SITE = "256-301-9993", "support@smartfox.us", "smartfox.us"
@@ -620,7 +620,7 @@ class Backup(Job):
                 return self._run()
             try:
                 os.makedirs(os.path.join(self.root, "logs"), exist_ok=True)
-                marker = load_json(os.path.join(self.root, MARKER))
+                marker = load_json(os.path.join(self.root, MARKER)) or {"pruned": ""}
                 if INSTALLED and WINDOWS and not marker.get("closed") and not share_of(show(self.root)):
                     # The service copies everyone's files, so only administrators may open the backup.
                     # This also keeps ransomware run by an ordinary user away from it.
@@ -831,51 +831,176 @@ class Backup(Job):
                 continue
             if old:
                 self.log(f"Removing history from {name} (older than {self.keep_days} days)")
+                marker = os.path.join(self.root, MARKER)
+                if name > (load_json(marker).get("pruned") or ""):     # no going back to before this one
+                    save_json(marker, {**load_json(marker), "pruned": name})
                 shutil.rmtree(os.path.join(base, name), onerror=force)
 
 
+def safe_parts(path):
+    """Split a path inside the backup, refusing anything that could lead out of it."""
+    parts = [p for p in re.split(r"[\\/]+" if WINDOWS else "/+", path or "") if p not in ("", ".")]
+    if any(p == ".." or "\0" in p or WINDOWS and ":" in p for p in parts) or os.path.isabs(path or ""):
+        raise BackupError("That is not a folder in the backup.")
+    return parts
+
+
+class View:
+    """The backup as it is now, or as it was right after an earlier backup.
+
+    Each backup moves what it replaces into history/<its time>. So the state after an earlier backup is
+    what later ones moved away, the oldest of those first, and otherwise what is in latest/. Files that
+    were new after that time cannot be told apart, so they are included too.
+    """
+
+    def __init__(self, root, when=""):
+        self.root, self.tops = root, [os.path.join(root, "latest")]
+        if not os.path.isdir(self.tops[0]):
+            raise BackupError(f"No backup found in {show(root)}.")
+        if when:
+            if when not in self.points(root):
+                raise BackupError("That backup is too old to go back to, or it did not finish.")
+            with contextlib.suppress(FileNotFoundError):
+                later = sorted(n for n in os.listdir(os.path.join(root, "history")) if is_stamp(n) and n > when)
+                self.tops = [os.path.join(root, "history", n) for n in later] + self.tops
+
+    @staticmethod
+    def points(root, limit=60):
+        """Times of finished backups that can still be put back, newest first."""
+        found, oldest = [], load_json(os.path.join(root, MARKER)).get("pruned")
+        if oldest is None:            # made by a version that did not note what it cleaned up, so be careful
+            with contextlib.suppress(OSError):
+                oldest = min(filter(is_stamp, os.listdir(os.path.join(root, "history"))), default=None)
+        with contextlib.suppress(OSError):
+            for name in sorted(os.listdir(os.path.join(root, "logs")), reverse=True):
+                if oldest is None and found:
+                    break
+                stamp, kind = os.path.splitext(name)
+                if len(found) >= limit or kind != ".log" or not is_stamp(stamp) \
+                        or stamp < (oldest or ""):
+                    continue
+                with contextlib.suppress(OSError), open(os.path.join(root, "logs", name), "rb") as f:
+                    f.seek(max(0, os.path.getsize(f.name) - 4000))
+                    if b"\nDone. " in f.read():
+                        found.append(stamp)
+        return found
+
+    def find(self, parts):
+        """(folders that together make this folder, or None; the file, or None)"""
+        folders = [t for t in self.tops if os.path.isdir(t)]
+        for depth, part in enumerate(parts, 1):
+            here = [os.path.join(f, part) for f in folders if os.path.lexists(os.path.join(f, part))]
+            here = [p for p in here if contains(show(self.root), show(p)) and not is_link(p)]
+            if not here:
+                return None, None
+            if not os.path.isdir(here[0]):
+                return None, here[0] if depth == len(parts) else None
+            folders = [p for p in here if os.path.isdir(p)]
+        return folders, None
+
+    @staticmethod
+    def listing(folders, problem=lambda path, exc: None):
+        """{key: (name, its folders or None, path, stat)}. Where two disagree, the first is right."""
+        found = {}
+        for folder in folders:
+            try:
+                with os.scandir(folder) as it:
+                    for entry in it:
+                        info, key = entry.stat(follow_symlinks=False), os.path.normcase(entry.name)
+                        if stat.S_ISDIR(info.st_mode) and not linked(info):
+                            if key not in found:
+                                found[key] = (entry.name, [entry.path], entry.path, info)
+                            elif found[key][1]:
+                                found[key][1].append(entry.path)
+                        elif stat.S_ISREG(info.st_mode) and key not in found:
+                            found[key] = (entry.name, None, entry.path, info)
+            except OSError as exc:
+                problem(folder, exc)
+        return found
+
+
+def is_stamp(name):
+    try:
+        return bool(dt.datetime.strptime(name, STAMP))
+    except ValueError:
+        return False
+
+
+def linked(info):
+    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) in (0xA000000C, 0xA0000003)
+
+
+def is_link(path):
+    try:
+        return linked(os.lstat(path))
+    except OSError:
+        return True
+
+
 class Restore(Job):
-    def __init__(self, dest, to, only="", overwrite=False, **kw):
+    doing = "restore"
+
+    def __init__(self, dest, to, only="", overwrite=False, when="", flat=False, **kw):
         super().__init__(**kw)
         self.root = backup_root(dest)
-        latest = os.path.join(self.root, "latest")
-        self.top = os.path.join(latest, os.path.normpath(only)) if only else latest
-        self.only = os.path.normpath(only) if only else ""
-        self.to, self.overwrite, self.kept = to, overwrite, 0
-        if not os.path.isdir(latest):
-            raise BackupError(f"No backup found in {dest}.")
-        if not contains(show(latest), show(self.top)) or not os.path.isdir(self.top):
-            raise BackupError(f"{only} is not a folder in the backup.")
+        parts = safe_parts(only)
+        self.only = os.path.join(*parts) if parts else ""
+        self.to, self.overwrite, self.kept, self.flat = to, overwrite, 0, flat
+        self.view = View(self.root, when)
+        self.folders, self.file = self.view.find(parts)
+        if not self.folders and not self.file:
+            raise BackupError(f"{only} is not in the backup.")
         if contains(show(self.root), to):
             raise BackupError("Restore to a folder outside the backup.")
 
+    def target(self):
+        """flat puts the chosen folder straight into `to`, without the folders above it."""
+        path = os.path.dirname(self.only) if self.file else self.only
+        if self.flat:
+            path = "" if self.file else os.path.basename(path)
+        return long_path(os.path.join(self.to, path))
+
+    def tree(self):
+        """Yield (relative folder, {name: (path, stat)})."""
+        if self.file:
+            yield "", {os.path.basename(self.file): (self.file, os.lstat(self.file))}
+            return
+        stack = [("", self.folders)]
+        while stack:
+            self.check_cancel()
+            rel, folders = stack.pop()
+            items = self.view.listing(folders, self.problem).values()
+            yield rel, {name: (path, info) for name, below, path, info in items if not below}
+            stack.extend((os.path.join(rel, name), below) for name, below, _, _ in items if below)
+
     def run(self):
         with single_run(), stay_awake():
-            self.log(f"Restoring {show(self.top)} to {self.to}")
+            self.log(f"Restoring {show(os.path.join(self.root, 'latest', self.only))} to {self.to}")
             self.quiet = True
-            for _, files, _ in self.walk(self.top):
-                self.total_bytes += sum(i.st_size for i in files.values())
+            for _, files in self.tree():
+                self.total_bytes += sum(info.st_size for _, info in files.values())
             self.quiet = False
-            target_top = long_path(os.path.join(self.to, self.only))
+            target_top = self.target()
             os.makedirs(target_top, exist_ok=True)
-            short = self.total_bytes - shutil.disk_usage(target_top).free
+            short = self.total_bytes + (SPARE_BYTES if self.flat else 0) - shutil.disk_usage(target_top).free
             if short > 0 and not self.overwrite:
                 raise BackupError(f"Not enough space: {human(short)} more is needed.")
-            for rel, files, _ in self.walk(self.top):
+            for rel, files in self.tree():
                 folder = os.path.join(target_top, rel) if rel else target_top
                 try:
                     os.makedirs(folder, exist_ok=True)
                 except OSError as exc:
                     self.problem(folder, exc)
                     continue
-                for name, info in files.items():
+                for name, (path, info) in files.items():
+                    self.check_cancel()
                     target = os.path.join(folder, name)
                     temp = os.path.join(folder, ".pcbackup-partial.tmp")
                     if os.path.lexists(target) and not self.overwrite:
                         self.kept += 1
                         continue
                     try:
-                        self.copy(os.path.join(self.top, rel, name), temp, info)
+                        self.copy(path, temp, info)
                         os.replace(temp, target)
                         self.copied += 1
                     except OSError as exc:
@@ -891,6 +1016,116 @@ class Restore(Job):
             self.log(f"Done. {self.copied:,} restored, {self.kept:,} already there and left "
                      f"alone, {self.errors:,} skipped.")
             return 1 if self.errors else 0
+
+
+class RestoreTest(Job):
+    """Really restores a random set of files, checks them and deletes them again.
+
+    A file that has not changed since is compared with the original on this PC. For the others the test shows
+    that the backup can still be read. The names of bad files are only written to a log inside the backup.
+    """
+    doing = "test"
+    FILES, EACH, ALL = 200, 200 * 1024 ** 2, 1024 ** 3
+
+    def __init__(self, dest, sources, **kw):
+        super().__init__(**kw)
+        self.root, self.sources, self.compared = backup_root(dest), sources, 0
+
+    def choose(self):
+        """Every file has the same chance, however many there are."""
+        chosen, seen, latest = [], 0, os.path.join(self.root, "latest")
+        for source in self.sources:
+            parts = [p for p in mirror_name(source).split(os.sep) if p]
+            stack = [("", [os.path.join(latest, *parts)])]
+            while stack:
+                self.check_cancel()
+                rel, folders = stack.pop()
+                if not rel and not os.path.isdir(folders[0]):
+                    continue                # a drive that has never been connected
+                for name, below, path, info in View.listing(folders, self.problem).values():
+                    if below:
+                        stack.append((os.path.join(rel, name), below))
+                    elif info.st_size <= self.EACH:
+                        seen += 1
+                        item = path, info, os.path.join(long_path(source), rel, name)
+                        if len(chosen) < self.FILES:
+                            chosen.append(item)
+                        elif (spot := random.randrange(seen)) < self.FILES:
+                            chosen[spot] = item
+        random.shuffle(chosen)
+        kept, size = [], 0
+        for item in chosen:
+            if size + item[1].st_size <= self.ALL:
+                size += item[1].st_size
+                kept.append(item)
+        self.total_bytes = size
+        return kept
+
+    def digest(self, path):
+        found = hashlib.sha256()
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(CHUNK), b""):
+                self.check_cancel()
+                found.update(block)
+        return found.digest()
+
+    def original(self, path, info):
+        """The original's digest, or None if it has changed, is gone or is in use."""
+        try:
+            before = os.lstat(path)
+            if linked(before) or getattr(before, "st_file_attributes", 0) & 0x00441000 \
+                    or not self.same(("", False, info.st_size, info.st_mtime), before):
+                return None
+            found, after = self.digest(path), os.lstat(path)
+            return found if (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns) else None
+        except OSError:
+            return None
+
+    def run(self):
+        folder = os.path.join(PRIVATE, "restore-test")
+        with single_run(), stay_awake():
+            shutil.rmtree(folder, ignore_errors=True)
+            os.makedirs(folder)
+            log = os.path.join(self.root, "logs", dt.datetime.now().strftime(STAMP) + "-restore-test.log")
+            try:
+                with open(log, "w", encoding="utf-8") as self.logfile:
+                    self.log("Testing whether files can be restored...")
+                    self._run(folder)
+            finally:
+                self.logfile = None
+                shutil.rmtree(folder, ignore_errors=True)
+        return 1 if self.errors else 0
+
+    def _run(self, folder):
+        files = self.choose()
+        if not files and not self.errors:
+            raise BackupError("There are no files in the backup to test.")
+        if shutil.disk_usage(folder).free < max([i.st_size for _, i, _ in files], default=0) + SPARE_BYTES:
+            raise BackupError("The test needs more free space on this PC.")
+        temp = os.path.join(folder, "file.tmp")
+        for path, info, source in files:
+            self.check_cancel()
+            try:
+                self.copy(path, temp, info)
+                got = self.digest(temp)
+                if os.path.getsize(temp) != info.st_size:
+                    raise OSError("the restored copy has the wrong size")
+                want = self.original(source, info)
+                if want and want != got and self.original(source, info) == want:
+                    raise OSError("the restored copy is different from the file on this PC")
+                self.compared += bool(want)
+                self.copied += 1
+            except OSError as exc:
+                if exc.errno == errno.ENOSPC:
+                    raise BackupError("The test needs more free space on this PC.")
+                if not os.path.isdir(self.root):
+                    raise BackupError("The destination disappeared. Was the drive unplugged?")
+                self.problem(path, exc)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.remove(temp)
+        self.log(f"Restore test: {self.copied:,} files restored, {self.compared:,} of them identical to the "
+                 f"originals on this PC, {self.errors:,} with a problem.")
 
 
 # ---------------------------------------------------------------- daily schedule
@@ -1111,7 +1346,7 @@ def alert_text(status, reason="", job=None):
     """(title, lines). File names stay out of it, because alerts leave this PC."""
     title = {"ok": "Backup finished", "skipped": "Backup finished, some files skipped",
              "failed": "Backup FAILED", "test": "Test alert",
-             "alarm": "WARNING: unusual changes to files"}[status]
+             "alarm": "WARNING: unusual changes to files", "untested": "Restore test FAILED"}[status]
     lines = ["Computer: " + platform.node(), "Time: " + dt.datetime.now().strftime("%Y-%m-%d %H:%M")]
     if reason:
         lines.append("Reason: " + reason)
@@ -1140,7 +1375,7 @@ def post_webhook(url, status, title, lines):
     if is_at("discord.com", "discordapp.com"):
         body = {"content": "\n".join([f"**{head}**", *lines]), "allowed_mentions": {"parse": []}}
     elif is_at("office.com", "logic.azure.com", "powerplatform.com", "powerautomate.com"):     # Teams
-        colour = {"failed": "Attention", "alarm": "Attention", "skipped": "Warning"}.get(status, "Good")
+        colour = {"failed": "Attention", "alarm": "Attention", "untested": "Attention", "skipped": "Warning"}.get(status, "Good")
         facts = [dict(zip(("title", "value"), line.split(": ", 1))) for line in lines if ": " in line]
         body = {"type": "message", "attachments": [{
             "contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": None,
@@ -1204,7 +1439,7 @@ def popup(title, text):
 
 
 def wanted(cfg, status):
-    return status in ("failed", "alarm", "test") or bool(cfg.get("on_" + status))
+    return status in ("failed", "alarm", "untested", "test") or bool(cfg.get("on_" + status))
 
 
 def send_alerts(status, reason="", job=None, cfg=None, unattended=False):
@@ -1241,6 +1476,9 @@ DASHBOARD = os.path.join(PRIVATE, "dashboard.json")
 OUTBOX = os.path.join(PRIVATE, "outbox")
 SEEN = os.path.join(PRIVATE, "seen.json")
 UPDATE_NOTE = os.path.join(PRIVATE, "update.json")
+TESTED = os.path.join(PRIVATE, "restore_test.json")      # how the last restore test went
+RESTORED = os.path.join(PRIVATE, "restored.json")        # how the last restore for the dashboard went
+DISKS = os.path.join(PRIVATE, "disks.json")              # drives that say they are failing
 
 
 class Disconnected(Exception):
@@ -1315,14 +1553,21 @@ def disconnect_dashboard():
 
 def backup_info():
     """What the dashboard shows about this PC. Never file names."""
-    cfg, free, hold = load_json(SETTINGS), None, {}
+    cfg, free, size, hold = load_json(SETTINGS), None, None, {}
     if INSTALLED:                     # the service noted these while the backup drive was connected
         seen = load_json(SEEN)
-        free, hold = seen.get("free"), seen.get("hold") or {}
+        free, size, hold = seen.get("free"), seen.get("size"), seen.get("hold") or {}
     elif cfg.get("dest"):
         with contextlib.suppress(OSError, TypeError):
-            free, hold = shutil.disk_usage(cfg["dest"]).free, open_hold(backup_root(cfg["dest"]))
-    return {"sources": cfg.get("sources", []), "dest": cfg.get("dest", ""), "free": free,
+            size, _, free = shutil.disk_usage(cfg["dest"])
+            hold = open_hold(backup_root(cfg["dest"]))
+
+    def aged(path):                   # how long ago, because this PC's clock may be wrong
+        note = load_json(path)
+        return {**note, "age": max(0, round(time.time() - note.pop("when", 0)))} if note.get("id") else None
+
+    return {"sources": cfg.get("sources", []), "dest": cfg.get("dest", ""), "free": free, "size": size,
+            "disks": load_json(DISKS).get("bad", []), "test": aged(TESTED), "restore": aged(RESTORED),
             "keep_days": cfg.get("keep_days", 30), "excludes": len(cfg.get("exclude", [])),
             "schedule": load_json(SCHEDULE).get("time", ""), "admin": is_admin(), "service": INSTALLED,
             "hold": {"since": round(hold["since"]), "why": hold.get("why", "")} if hold.get("since") else None,
@@ -1349,12 +1594,13 @@ class Reporter:
     can() lists the commands that make sense right now, and do(kind, args) carries one out and
     returns a short message. Anything else the server might send is ignored.
     """
-    KINDS = ("run", "stop", "schedule", "keep_days", "update", "clear_alarm")
+    KINDS = ("run", "stop", "schedule", "keep_days", "update", "clear_alarm", "test", "browse", "restore")
 
     def __init__(self, current, can, do, on_status=lambda text: None):
         self.current, self.can, self.do, self.on_status = current, can, do, on_status
         self.results, self.wake, self.ended = [], threading.Event(), False
         self.eager = 0.0              # stay quick for a while after someone sends a command
+        self.browsing = 0.0           # and quicker still while they look through a backup
         self.busy = threading.Lock()
         self.thread = threading.Thread(target=self.loop, daemon=True)
         self.thread.start()
@@ -1366,7 +1612,7 @@ class Reporter:
                 if load_link():
                     again = self.sync()
                     quick = self.current() or time.monotonic() < self.eager
-                    pause = 1 if again else 10 if quick else 60
+                    pause = 1 if again else 2 if time.monotonic() < self.browsing else 10 if quick else 60
             except Disconnected:
                 disconnect_dashboard()
                 self.on_status("The dashboard removed this computer. It is no longer connected.")
@@ -1383,6 +1629,7 @@ class Reporter:
                 return False
             body = {**about_this_pc(), "info": backup_info(), "can": [] if last else self.can()}
             if job:
+                body["info"]["doing"] = getattr(job, "doing", "backup")
                 total = getattr(job, "total_bytes", 0)
                 body.update(state="running", progress=int(100 * job.done_bytes / total) if total else 0)
             elif last or not engine_busy():
@@ -1411,11 +1658,16 @@ class Reporter:
                 if kind not in self.KINDS:
                     continue
                 self.eager = time.monotonic() + 180
+                if kind == "browse":
+                    self.browsing = time.monotonic() + 90
                 try:
                     message, ok = self.do(kind, command.get("args") or {}), True
                 except Exception as exc:
                     message, ok = str(exc), False
-                self.results.append({"id": command.get("id"), "ok": ok, "message": message})
+                answer = {"id": command.get("id"), "ok": ok, "message": message}
+                if isinstance(message, dict):
+                    answer.update(message="", data=message)
+                self.results.append(answer)
             return bool(self.results)
 
     def finish(self):
@@ -1444,6 +1696,91 @@ def remote_keep_days(args):
     return "Kept for ever" if days == 0 else f"Kept for {days} days"
 
 
+def look_inside(dest, args):
+    """One folder of the backup, for someone choosing what to restore. This is the only time names are sent."""
+    path, when = args.get("path") or "", args.get("when") or ""
+    if not isinstance(path, str) or not isinstance(when, str) or len(path) > 1000:
+        raise BackupError("That is not a folder in the backup.")
+    root = backup_root(dest or "")
+    view, parts = View(root, when), safe_parts(path)
+    folders, _ = view.find(parts)
+    if not folders:
+        raise BackupError("That folder is not in the backup.")
+    problems, items, room, more = [], [], 40_000, False
+    found = view.listing(folders, lambda path, exc: problems.append(exc))
+    if problems and not found:
+        raise BackupError("The backup could not be read.")
+    for name, below, _, info in sorted(found.values(), key=lambda i: (not i[1], i[0].lower())):
+        item = [name, None if below else info.st_size, round(info.st_mtime)]
+        room -= len(json.dumps(item)) + 2
+        if room < 0 or len(items) >= 500:
+            more = True
+            break
+        items.append(item)
+    return {"path": "/".join(parts), "when": when, "items": items, "more": more, "points": View.points(root)}
+
+
+def owner_of(path):
+    """The SID of the person whose profile holds this path in the backup, or None."""
+    if not WINDOWS:
+        return None
+    import winreg
+    wanted = os.path.normcase(os.path.join(*safe_parts(path)) if path else "") + os.sep
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList") as top:
+        for i in range(winreg.QueryInfoKey(top)[0]):
+            sid = winreg.EnumKey(top, i)
+            if not re.fullmatch(r"S-1-(5-21|12-1)(-\d+)+", sid):
+                continue
+            with contextlib.suppress(OSError), winreg.OpenKey(top, sid) as key:
+                home = os.path.expandvars(winreg.QueryValueEx(key, "ProfileImagePath")[0])
+                if wanted.startswith(os.path.normcase(mirror_name(home)) + os.sep):
+                    return sid
+    return None
+
+
+def new_restore_folder():
+    """A new folder that only administrators can open. Made in private and then moved into place, so that
+    nobody can prepare it or slip something into it."""
+    name = "Restored files " + dt.datetime.now().strftime("%Y-%m-%d %H%M%S")
+    place = os.path.join(os.path.splitdrive(system_folder())[0] + "\\" if WINDOWS else os.path.expanduser("~"), name)
+    temp = os.path.join(PRIVATE, "restore-" + os.urandom(8).hex())
+    os.makedirs(temp, 0o700)
+    try:
+        if WINDOWS:
+            code, said = tool("icacls.exe", temp, "/inheritance:r", "/grant:r", f"{SYSTEM}:(OI)(CI)F",
+                              f"{ADMINS}:(OI)(CI)F", "/Q")
+            if code:
+                raise OSError(said.strip() or "icacls failed")
+        os.rename(temp, place)
+    except OSError as exc:
+        os.rmdir(temp)
+        raise BackupError(f"Cannot make a folder for the restored files: {exc}")
+    return place
+
+
+DISK_SCRIPT = r"""
+$bad = @{}; $all = @(Get-PhysicalDisk)
+foreach ($d in $all) { $h = "$($d.HealthStatus)"
+  if ($h -in 'Warning', 'Unhealthy', '1', '2') { $bad["$($d.FriendlyName)"] = 'Windows reports a problem with it' } }
+try {
+  $says = @(Get-CimInstance -Namespace root/wmi -ClassName MSStorageDriver_FailurePredictStatus | Where-Object PredictFailure)
+  foreach ($s in $says) { $id = $s.InstanceName -replace '_\d+$', ''
+    $d = Get-CimInstance Win32_DiskDrive | Where-Object { $_.PNPDeviceID -eq $id } | Select-Object -First 1
+    $name = 'A drive'; if ($d) { $name = "$($d.Model)" }
+    $bad[$name] = 'it predicts that it will fail soon' }
+} catch { }
+@{ checked = $all.Count; bad = @($bad.Keys | ForEach-Object { @{ name = $_; why = $bad[$_] } }) } | ConvertTo-Json -Depth 4 -Compress
+"""
+
+
+def check_disks():
+    """Ask Windows which drives are failing. USB and network drives often do not say."""
+    found = json.loads(powershell(DISK_SCRIPT, 90))
+    bad = [{"name": str(d["name"]).strip()[:80], "why": str(d["why"])[:80]} for d in found.get("bad") or []][:8]
+    save_json(DISKS, {"when": time.time(), "checked": found.get("checked"), "bad": bad})
+    return bad
+
+
 # ---------------------------------------------------------------- network shares
 
 SHARE = os.path.join(PRIVATE, "share.json")
@@ -1470,6 +1807,9 @@ def load_share():
     return saved.get("user", ""), password
 
 
+SHARE_LOCK, SHARE_USERS = threading.Lock(), {}
+
+
 @contextlib.contextmanager
 def connected(dest, sign_in=None):
     """Sign in to the network share for as long as it is needed. The service has no share of its own."""
@@ -1488,16 +1828,23 @@ def connected(dest, sign_in=None):
 
     network = ctypes.windll.mpr
     target = Resource(type=1, remote=share)
-    code = network.WNetAddConnection2W(ctypes.byref(target), password, user, 0)
-    if code == 1219:                  # already connected as someone else
-        network.WNetCancelConnection2W(share, 0, True)
-        code = network.WNetAddConnection2W(ctypes.byref(target), password, user, 0)
-    if code:
-        raise BackupError(f"Cannot sign in to {share}: {ctypes.FormatError(code).strip()}")
+    key = share.lower()
+    with SHARE_LOCK:                  # someone may look through the backup while another one runs
+        if not SHARE_USERS.get(key):
+            code = network.WNetAddConnection2W(ctypes.byref(target), password, user, 0)
+            if code == 1219:          # already connected as someone else
+                network.WNetCancelConnection2W(share, 0, True)
+                code = network.WNetAddConnection2W(ctypes.byref(target), password, user, 0)
+            if code:
+                raise BackupError(f"Cannot sign in to {share}: {ctypes.FormatError(code).strip()}")
+        SHARE_USERS[key] = SHARE_USERS.get(key, 0) + 1
     try:
         yield
     finally:
-        network.WNetCancelConnection2W(share, 0, True)
+        with SHARE_LOCK:
+            SHARE_USERS[key] -= 1
+            if not SHARE_USERS[key]:
+                network.WNetCancelConnection2W(share, 0, True)
 
 
 def without_drive_letter(path):
@@ -1534,16 +1881,17 @@ class Service:
         self.cancel = threading.Event()
         self.lines, self.progress, self.run_number, self.note = [], (0, 0, ""), 0, None
         self.link_status, self.written, self.updating = "", None, False
+        self.next_check = time.monotonic() + 60
 
     # -- doing backups
 
     def busy(self):
         return bool(self.thread and self.thread.is_alive())
 
-    def start(self):
+    def start(self, work=None, *args):
         with self.lock:
             if self.busy():
-                raise BackupError("A backup is already running.")
+                raise BackupError("This PC is busy with a backup, test or restore. Try again when it is done.")
             if self.updating:
                 raise BackupError("An update is being installed.")
             if not load_json(SETTINGS).get("dest"):
@@ -1551,11 +1899,11 @@ class Service:
             self.cancel.clear()
             self.lines, self.progress = [], (0, 0, "Starting")
             self.run_number += 1
-            self.thread = threading.Thread(target=self.backup, daemon=True)
+            self.thread = threading.Thread(target=work or self.backup, args=args, daemon=True)
             self.thread.start()
 
     def say(self, text):
-        if not text.startswith("SKIPPED"):      # everyone can read the status, so no file names
+        if not text.startswith(("SKIPPED", "Restoring ")):      # everyone can read the status, so no file names
             self.lines = (self.lines + [text])[-100:]
 
     def backup(self):
@@ -1590,22 +1938,106 @@ class Service:
                 text = reason or (job.alarm if job else "") or f"{job.copied:,} files copied, {job.errors:,} skipped."
                 self.note = {"id": str(time.time()), "title": title, "text": text[:250]}
         self.reporter.wake.set()
+        if status in ("ok", "skipped") and not job.alarm and self.test_due() and not self.ending.is_set():
+            self.test()
+
+    @staticmethod
+    def test_due():
+        """Every week, after a good backup. After a failed test, again the next day."""
+        last = load_json(TESTED)
+        return not 0 <= time.time() - last.get("when", 0) < (6.5 * 86400 if last.get("ok") else 20 * 3600)
+
+    def test(self):
+        import uuid
+        cfg, job, reason = load_json(SETTINGS), None, ""
+        self.reporter.wake.set()
+        try:
+            with connected(cfg.get("dest")):
+                if not os.path.isdir(os.path.join(backup_root(cfg.get("dest") or ""), "latest")):
+                    raise BackupError(f"Cannot find the backup in {cfg.get('dest')}. Is the drive connected?")
+                job = self.job = RestoreTest(cfg["dest"], cfg.get("sources") or default_sources(cfg["dest"]),
+                                             cancel=self.cancel, log=self.say, progress=self.tick)
+                if job.run():
+                    reason = (f"{job.errors:,} of the files or folders tried could not be restored correctly. "
+                              "Their names are in the newest restore-test log inside the backup")
+        except Cancelled:
+            self.say("The restore test was stopped.")
+            return
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, BackupError) else f"Something went wrong: {exc}"
+        finally:
+            self.job = None
+            self.reporter.wake.set()
+        with contextlib.suppress(OSError):
+            save_json(TESTED, {"id": str(uuid.uuid4()), "when": time.time(), "ok": not reason, "reason": reason[:300],
+                               "files": job.copied if job else 0, "compared": job.compared if job else 0})
+        self.reporter.wake.set()
+        if reason:
+            self.say("RESTORE TEST FAILED: " + reason)
+            cfg = load_alerts()
+            for problem in send_alerts("untested", reason, cfg=cfg):
+                self.say("WARNING: " + problem)
+            if cfg["popup"]:
+                self.note = {"id": str(time.time()), "title": alert_text("untested")[0], "text": reason[:250]}
+
+    def restore(self, path, when):
+        """For the dashboard. Always into a new folder, so nothing on the PC is overwritten."""
+        import uuid
+        cfg, job, reason, to, status = load_json(SETTINGS), None, "", "", "failed"
+        self.say("Files are being restored, as asked on the dashboard.")
+        self.reporter.wake.set()
+        try:
+            with connected(cfg.get("dest")):
+                to = new_restore_folder()
+                job = self.job = Restore(cfg["dest"], to, path, when=when, flat=True, cancel=self.cancel,
+                                         log=self.say, progress=self.tick)
+                status = "skipped" if job.run() else "ok"
+        except Cancelled:
+            status = "cancelled"
+            self.say("The restore was stopped. What was already restored is still there.")
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, BackupError) else f"Something went wrong: {exc}"
+        self.job = None
+        if to and not (job and job.copied):
+            with contextlib.suppress(OSError):
+                shutil.rmtree(to)
+                to = ""
+        if to and WINDOWS:            # only now, so nobody can meddle while files are still being written
+            with contextlib.suppress(OSError):
+                person = owner_of(path)
+                if person:
+                    tool("icacls.exe", to, "/grant", f"*{person}:(OI)(CI)RX", "/Q")
+        if reason:
+            self.say("The restore failed.")          # the reason may name a folder, and everyone can read this
+        with contextlib.suppress(OSError):
+            save_json(RESTORED, {"id": str(uuid.uuid4()), "when": time.time(), "status": status, "reason": reason[:300],
+                                 "to": to, "files": job.copied if job else 0, "skipped": job.errors if job else 0})
+        self.reporter.wake.set()
 
     def tick(self, done, total, text):
-        self.progress = done, total, text if not total else "Copying files"
+        doing = {"test": "Testing a restore", "restore": "Restoring files"}.get(getattr(self.job, "doing", ""))
+        self.progress = done, total, doing or (text if not total else "Copying files")
 
     def look(self, cfg):
         """Remember what can only be seen while the backup drive is connected."""
         with contextlib.suppress(OSError, BackupError):
-            save_json(SEEN, {"free": shutil.disk_usage(cfg["dest"]).free, "hold": open_hold(backup_root(cfg["dest"]))})
+            size, _, free = shutil.disk_usage(cfg["dest"])
+            save_json(SEEN, {"free": free, "size": size, "hold": open_hold(backup_root(cfg["dest"]))})
+
+    def check_drives(self):
+        """Once a day, and an hour later if Windows did not answer."""
+        with contextlib.suppress(Exception):
+            check_disks()
+            self.next_check = time.monotonic() + 86400
+            self.reporter.wake.set()
 
     # -- requests
 
     def can(self):
         if self.updating:
             return []
-        always = ["schedule", "keep_days", "clear_alarm"]
-        return always + (["stop"] if self.busy() else [] if engine_busy() else ["run", "update"])
+        always = ["schedule", "keep_days", "clear_alarm", "browse"]
+        return always + (["stop"] if self.busy() else [] if engine_busy() else ["run", "update", "test", "restore"])
 
     def do(self, kind, args):
         if kind == "run":
@@ -1618,6 +2050,19 @@ class Service:
             return remote_schedule(args)
         if kind == "keep_days":
             return remote_keep_days(args)
+        if kind == "test":
+            self.start(self.test)
+            return "Started"
+        if kind == "browse":
+            dest = load_json(SETTINGS).get("dest")
+            with connected(dest):
+                return look_inside(dest, args)
+        if kind == "restore":
+            path, when = args.get("path"), args.get("when") or ""
+            if not isinstance(path, str) or not isinstance(when, str) or len(path) > 1000 or not safe_parts(path):
+                raise BackupError("Choose a folder or file to restore.")
+            self.start(self.restore, path, when)
+            return "Started"
         if kind == "clear_alarm":
             cfg = load_json(SETTINGS)
             with connected(cfg.get("dest")):
@@ -1708,6 +2153,9 @@ class Service:
             save_json(SCHEDULE, {**plan, "fired": time.time()})
             with contextlib.suppress(BackupError):
                 self.start()
+        if WINDOWS and time.monotonic() > self.next_check:
+            self.next_check = time.monotonic() + 3600
+            threading.Thread(target=self.check_drives, daemon=True).start()
         self.show()
 
     def show(self):
@@ -1726,6 +2174,7 @@ class Service:
     def run(self):
         os.makedirs(INBOX, exist_ok=True)
         self.after_update()
+        shutil.rmtree(os.path.join(PRIVATE, "restore-test"), ignore_errors=True)     # after a power cut
         if WINDOWS:
             with contextlib.suppress(Exception):
                 Snapshots.forget_old()
@@ -3399,7 +3848,8 @@ def main():
     p = sub.add_parser("restore", help="copy files back out of the last backup")
     p.add_argument("--dest", help="where the backup is (default: saved location)")
     p.add_argument("--to", required=True, help="folder to restore into")
-    p.add_argument("--only", default="", help="restore one folder, for example C/Users/me")
+    p.add_argument("--only", default="", help="restore one folder or file, for example C/Users/me")
+    p.add_argument("--when", default="", help="as it was after an earlier backup, named like its log: 2026-12-15_200000")
     p.add_argument("--overwrite", action="store_true", help="replace files that already exist")
     p = sub.add_parser("connect", help="connect this PC to the web dashboard")
     p.add_argument("address", help="dashboard address, https://...")
@@ -3450,7 +3900,7 @@ def main():
             if not (args.dest or cfg.get("dest")):
                 raise BackupError("Say where the backup is with --dest.")
             return Restore(args.dest or cfg["dest"], args.to, args.only, args.overwrite,
-                           cancel=cancel).run()
+                           args.when, cancel=cancel).run()
         if args.dest:
             args.dest = os.path.abspath(args.dest)
             if args.dest != cfg.get("dest") and not args.source:
