@@ -3,6 +3,20 @@ const $ = (id) => document.getElementById(id);
 const HOUR = 3600, DAY = 86400;
 let data = null, filter = "all", openId = null, timer = null;
 
+/** Needs a second press, because it touches every computer. */
+let allArmed = "";
+function updateAll(list) {
+  const button = el("button", { onclick: async () => {
+    if (allArmed !== data.latest) { allArmed = data.latest; draw(); setTimeout(() => { allArmed = ""; if (data) draw(); }, 8000); return; }
+    allArmed = ""; button.disabled = true;
+    const done = await Promise.allSettled(list.map((d) => api(`devices/${d.id}/command`, "POST", { kind: "update", version: data.latest })));
+    const bad = done.find((r) => r.status === "rejected");
+    await refresh();
+    if (bad) $("stale").textContent = bad.reason.message;
+  } }, allArmed === data.latest ? `Press again to update ${plural(list.length, "computer")}` : "Update all");
+  return button;
+}
+
 /** Build an element. Text is always set as text, never as HTML, because it comes from other computers. */
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -44,13 +58,17 @@ const when = (t) => new Date(t * 1000).toLocaleString([], { month: "short", day:
 /** One plain answer to "is this computer all right?" */
 function health(d) {
   const { now, overdue_hours } = data, online = now - d.last_seen < 200;
+  // Says something until a person has looked, whatever happened since.
+  if (d.info.hold) return { key: "alarm", text: "Possible ransomware", note: d.info.hold.why, online };
   if (d.state === "running" && online) return { key: "running", text: `Backing up, ${d.progress}%`, online };
   if (d.last_job?.status === "failed") return { key: "failed", text: "Last backup failed", note: d.last_job.reason, online };
   if (now - (d.last_good ?? d.created) > overdue_hours * HOUR) return { key: "overdue", text: "Overdue", online };
   if (!d.last_good) return { key: "new", text: "Waiting for first backup", online };
   return { key: "ok", text: "Protected", note: d.last_job.skipped ? plural(d.last_job.skipped, "file") + " skipped" : "", online };
 }
-const groups = { all: "All", failed: "Failed", overdue: "Overdue", running: "Backing up", new: "Waiting", ok: "Protected", offline: "Offline" };
+const older = (a, b) => { const [x, y] = [a, b].map((v) => v.split(".").map(Number)); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] < y[i]; return false; };
+const canUpdate = (d) => Boolean(data.latest && d.version && older(d.version, data.latest));
+const groups = { all: "All", alarm: "Possible ransomware", failed: "Failed", overdue: "Overdue", running: "Backing up", new: "Waiting", ok: "Protected", offline: "Offline" };
 const matches = (d, key) => key === "all" || (key === "offline" ? !d.health.online : d.health.key === key);
 
 function days(d) {
@@ -96,17 +114,20 @@ function row(d) {
 
 function draw() {
   for (const d of data.devices) d.health = health(d);
-  const all = data.devices, bad = all.filter((d) => ["failed", "overdue"].includes(d.health.key)).length;
+  const all = data.devices, bad = all.filter((d) => ["alarm", "failed", "overdue"].includes(d.health.key)).length;
   $("headline").textContent = !all.length ? "No computers connected yet" : bad ? `${bad} of ${plural(all.length, "computer")} need${bad === 1 ? "s" : ""} attention`
     : all.some((d) => d.health.key === "new") ? "No problems. Some computers are waiting for their first backup" : all.length === 1 ? "Your computer is protected" : `All ${all.length} computers are protected`;
   document.title = (bad ? `(${bad}) ` : "") + "SmartFox Den dashboard";
   if (filter !== "all" && !all.some((d) => matches(d, filter))) filter = "all";
   $("filters").replaceChildren(...Object.entries(groups).map(([key, label]) => [key, label, all.filter((d) => matches(d, key)).length])
     .filter(([key, , n]) => n || key === "all").map(([key, label, n]) => el("button", { "aria-pressed": String(filter === key), onclick: () => { filter = key; draw(); } }, `${label} ${n}`)));
-  const order = ["failed", "overdue", "running", "new", "ok"], find = $("search").value.trim().toLowerCase();
+  const behind = data.me.organise ? all.filter((d) => canUpdate(d) && d.info.service && !d.updating) : [];
+  $("updates").hidden = !behind.length;
+  $("updates").replaceChildren(el("p", {}, `SmartFox Den ${data.latest} is ready for ${plural(behind.length, "computer")}. Try one first: open it and press Update.`), updateAll(behind));
+  const order = ["alarm", "failed", "overdue", "running", "new", "ok"], find = $("search").value.trim().toLowerCase();
   const shown = all.filter((d) => matches(d, filter) && (d.name + " " + d.client).toLowerCase().includes(find));
   const byClient = Map.groupBy ? Map.groupBy(shown, (d) => d.client) : shown.reduce((m, d) => m.set(d.client, [...(m.get(d.client) ?? []), d]), new Map());
-  const worst = (list) => Math.min(...list.map((d) => order.indexOf(d.health.key)), 2); // clients with problems first
+  const worst = (list) => Math.min(...list.map((d) => order.indexOf(d.health.key)), 3); // clients with problems first
   const fleet = [...byClient].sort((a, b) => worst(a[1]) - worst(b[1]) || a[0].localeCompare(b[0])).map(([client, list]) => el("section", {}, el("h2", { class: "client" }, client),
     ...list.sort((a, b) => order.indexOf(a.health.key) - order.indexOf(b.health.key) || a.name.localeCompare(b.name)).map(row)));
   if (!all.length) fleet.push(el("p", { class: "empty" }, data.me.organise ? "Press Add computers to make a code, then enter it in SmartFox Den on each PC. They show up here within a minute." : "Computers show up here once an administrator connects them."));
@@ -149,10 +170,14 @@ async function drawDevice() {
   const time = el("input", { type: "time", value: /^\d/.test(info.schedule) ? info.schedule : "20:00", "aria-label": "Daily time" });
   const keep = el("input", { type: "number", min: 0, max: 3650, value: info.keep_days ?? 30, "aria-label": "Days to keep old versions" });
   const name = el("input", { value: d.name, maxLength: 80 }), client = el("input", { value: d.client, maxLength: 80 });
-  const names = { run: "Back up now", stop: "Stop", schedule: "Change daily time", keep_days: "Change how long old versions are kept" };
+  const names = { run: "Back up now", stop: "Stop", schedule: "Change daily time", keep_days: "Change how long old versions are kept", update: "Update SmartFox Den", clear_alarm: "Mark the changes as expected" };
   const manage = data.me.control, own = data.me.organise;
   const states = { pending: h.online ? "Waiting" : "Waiting for the PC to come online", sent: "Sent", done: "Done", failed: "Did not work", expired: "Expired" };
   const results = { ok: "Backed up", skipped: "Backed up, files skipped", failed: "Failed" };
+  const expected = el("button", { onclick: () => {
+    if (expected.dataset.sure !== "1") { expected.dataset.sure = "1"; expected.textContent = "Press again if you are sure the PC is clean"; return; }
+    command(d, { kind: "clear_alarm" }, expected);
+  } }, "These changes were expected");
   const remove = el("button", { class: "danger", onclick: async () => {
     if (remove.dataset.sure !== "1") { remove.dataset.sure = "1"; remove.textContent = "Press again to remove it and its history"; return; }
     try { await api("devices/" + id, "DELETE"); $("device").close(); refresh(); } catch (e) { error.textContent = e.message; }
@@ -164,9 +189,14 @@ async function drawDevice() {
     el("dl", {}, ...[["Client", d.client], ["Seen", h.online ? "Online now" : ago(d.last_seen, data.now)], ["Last good backup", d.last_good ? when(d.last_good) : "None yet"],
       ["Backs up", (info.sources ?? []).join(", ") || "Not set up on the PC yet"], ["To", info.dest || "Not set up on the PC yet"],
       ["Free space there", info.free != null ? size(info.free) : "Unknown"], ["Left out", info.excludes ? plural(info.excludes, "pattern") : "Nothing extra"],
-      ["Runs as", info.admin ? "Administrator" : "Standard user, so other users' files are skipped"], ["System", d.os + ", SmartFox Den " + d.version]]
+      ["Runs as", info.service ? "Windows service, also when nobody is signed in" : info.admin ? "Administrator, while someone is signed in" : "Standard user, so other users' files are skipped"], ["System", d.os + ", SmartFox Den " + d.version]]
       .flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])),
+    info.hold ? el("div", { class: "warn" }, el("p", {}, el("b", {}, "Check this PC before doing anything else. "), `${info.hold.why}. Noticed ${when(info.hold.since)}. Older versions are being kept, so the good copies are safe in the backup's history folder.`),
+      own ? expected : "") : null,
+    info.update_error ? el("p", { class: "overdue" }, info.update_error) : null,
     manage ? el("h3", {}, "Manage") : null,
+    own && canUpdate(d) ? el("div", { class: "row" }, info.service ? el("button", { disabled: Boolean(d.updating), onclick: (e) => command(d, { kind: "update", version: data.latest }, e.target) }, d.updating ? `Updating to ${data.latest}` : `Update to ${data.latest}`)
+      : el("span", { class: "dim" }, `Version ${data.latest} is out. This PC still runs the app without its setup program, so install the new one there by hand once.`)) : null,
     manage ? el("div", { class: "stack" },
       el("div", { class: "row" }, h.key === "running" ? el("button", { onclick: (e) => command(d, { kind: "stop" }, e.target) }, "Stop this backup")
         : el("button", { class: "go", disabled: Boolean(d.waiting), onclick: (e) => command(d, { kind: "run" }, e.target) }, d.waiting ? "Waiting for PC" : "Back up now")),
@@ -176,11 +206,11 @@ async function drawDevice() {
       el("p", { class: "dim" }, "At least 7 days, or 0 for ever. What gets backed up, and where to, can only be changed on the PC itself.")) : null,
     el("h3", {}, "Backups"),
     detail.jobs.length ? el("div", { class: "list" }, ...detail.jobs.map((j) => el("div", {},
-      el("span", {}, el("span", { class: "status " + j.status }, results[j.status]), el("small", { class: "sub" }, j.reason || `${plural(j.copied, "file")} copied (${size(j.bytes)})${j.skipped ? `, ${j.skipped.toLocaleString()} skipped` : ""}${j.online_only ? `, ${j.online_only.toLocaleString()} online-only not included` : ""}`)),
+      el("span", {}, el("span", { class: "status " + j.status }, results[j.status]), j.alarm ? el("small", { class: "sub alarm" }, j.alarm) : "", el("small", { class: "sub" }, j.reason || `${plural(j.copied, "file")} copied (${size(j.bytes)})${j.skipped ? `, ${j.skipped.toLocaleString()} skipped` : ""}${j.online_only ? `, ${j.online_only.toLocaleString()} online-only not included` : ""}`)),
       el("span", {}, when(j.finished))))) : el("p", { class: "dim" }, "No backups reported yet."),
     detail.commands.length ? el("h3", {}, "Sent from here") : null,
     detail.commands.length ? el("div", { class: "list" }, ...detail.commands.map((c) => el("div", {},
-      el("span", {}, names[c.kind] + (c.args.time ? `: ${c.args.time}` : c.args.days !== undefined ? `: ${c.args.days || "for ever"}` : "")),
+      el("span", {}, names[c.kind] + (c.args.time ? `: ${c.args.time}` : c.args.version ? ` to ${c.args.version}` : c.args.days !== undefined ? `: ${c.args.days || "for ever"}` : "")),
       el("span", {}, states[c.status] + (c.message ? ". " + c.message : ""), el("small", { class: "sub" }, `${c.who ? c.who + ", " : ""}${when(c.created)}`))))) : null,
     own ? el("h3", {}, "Details") : null,
     own ? el("form", { onsubmit: async (e) => { e.preventDefault(); try { await api("devices/" + id, "PATCH", { name: name.value, client: client.value }); document.activeElement.blur(); await refresh(); } catch (x) { error.textContent = x.message; } } },

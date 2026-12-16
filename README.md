@@ -41,7 +41,7 @@ Protect the whole site, but add a Bypass rule for `/api/enroll` and `/api/sync`,
 ## Add PCs
 
 Press **Add computers** to make a code for a client. On each PC open SmartFox Den, press **Dashboard...** and enter the
-address and code. To do it from a script: `"SmartFox Den.exe" connect https://ADDRESS CODE`
+address and code. Only administrators of the PC can do this.
 
 ## Put it on your phone
 
@@ -54,12 +54,13 @@ are made automatically, so there is nothing to set up.
 
 ## What the dashboard can do to a PC
 
-Start or stop a backup, change the daily time, and change how long old versions are kept (at least 7 days).
-It cannot read files, see file names, restore, delete, run programs, or change what is backed up or where to.
-The PC enforces this list itself, whatever the website sends.
+Start or stop a backup, change the daily time, change how long old versions are kept (at least 7 days), install an
+update, and confirm that unusual changes were expected. It cannot read files, see file names, restore, delete, run
+anything else, or change what is backed up or where to. The PC enforces this list itself, whatever the website sends,
+and only installs updates that carry SmartFox's signature.
 
-PCs check in once a minute, and every 10 seconds during a backup. They can only be managed while someone is signed
-in to Windows and SmartFox Den is open or in the tray. Daily backups report in either way.
+PCs check in once a minute, and every 10 seconds during a backup. Installed with the setup program, the app is a
+Windows service and can be managed whenever the PC is on. The Windows app is in [agent](agent/README.md).
 
 ## Try it locally
 

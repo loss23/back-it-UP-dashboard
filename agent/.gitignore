@@ -1,0 +1,7 @@
+__pycache__/
+build/
+dist/
+*.key
+*.pem
+SmartFox-Den-Setup-*.exe
+update.json
