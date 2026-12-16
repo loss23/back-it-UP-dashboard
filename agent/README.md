@@ -1,0 +1,33 @@
+# SmartFox Den for Windows
+
+Backs up a whole PC to a drive or network share. Installed with the setup program, it runs as a Windows service,
+so it works when nobody is signed in and copies files that are open.
+
+| File | What it is |
+| --- | --- |
+| `smartfox_den.py` | The app: backup engine, service, window, alerts, dashboard link |
+| `den_update.py` | Checks the signature on an update before anything is run |
+| `den.spec`, `setup.nsi` | Build the program and its setup |
+| `release.py` | Signs a release |
+| `tests/` | Run on every push, most of them on real Windows |
+
+## Put out a new version
+
+1. Change `VERSION` in `smartfox_den.py` and push.
+2. Tag it: `git tag v1.4.0 && git push origin v1.4.0`. GitHub tests it on Windows and makes a **draft** release.
+3. Download the setup program from the draft and sign it on your own computer:
+   `python release.py sign den-signing.key SmartFox-Den-Setup-1.4.0.exe`
+4. Add `update.json` to the draft and publish it. Within 15 minutes the dashboard offers the update.
+5. Update one PC first, check that its next backup works, then press **Update all**.
+
+**The signing key** can install software on every client PC. Keep it in a password manager and nowhere else: not on
+GitHub, not in the dashboard, not on a client's PC. If it is lost, PCs need the next version installed by hand.
+
+## Good to know
+
+- Settings are in `C:\ProgramData\SmartFox Den`, and only administrators can change them. Uninstalling keeps them, and the backups.
+- A local backup folder can only be opened by administrators, because it holds every user's files.
+- Open files are copied from a Windows snapshot, as they were at that moment. For a database that is like a power cut:
+  usually fine, but also keep the program's own backups.
+- If a backup finds that a large share of personal files were changed, removed or renamed, it warns you and stops
+  deleting old versions until someone says the changes were expected, and for 7 days after that.

@@ -2,6 +2,7 @@ name: Windows app
 on:
   push:
     branches: [main, windows-app]
+    tags: ["v*"]
     paths: ["agent/**", ".github/workflows/windows-app.yml"]
 permissions:
   contents: read
@@ -40,3 +41,19 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: window, path: C:\builds\window.png, if-no-files-found: ignore }
+      - name: SHOW
+        run: python -c "import base64,io;from PIL import Image;i=Image.open(r'C:\builds\window.png').convert('RGB');i.thumbnail((1000,1000));b=io.BytesIO();i.save(b,'JPEG',quality=55);print('IMG:'+base64.b64encode(b.getvalue()).decode())"
+  release:
+    # A tag such as v1.3.0 makes a draft. It goes out once update.json, signed on your own computer, is added.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    defaults: { run: { shell: bash, working-directory: . } }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: setup }
+      - env: { GH_TOKEN: "${{ github.token }}", TAG: "${{ github.ref_name }}", REPO: "${{ github.repository }}" }
+        run: |
+          test -f "SmartFox-Den-Setup-${TAG#v}.exe"
+          gh release create "$TAG" --repo "$REPO" --draft --title "SmartFox Den ${TAG#v}" --notes "Windows setup program." "SmartFox-Den-Setup-${TAG#v}.exe"

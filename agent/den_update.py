@@ -8,7 +8,7 @@ import hashlib
 import json
 import re
 
-PUBLIC_KEY = "0000000000000000000000000000000000000000000000000000000000000000"
+PUBLIC_KEY = "e415cd4dac75e68ea64ce4e61a1f1f0e1076286404e577cb00f9d61a451e5317"
 RELEASES = "https://github.com/loss23/back-it-UP-dashboard/releases/download/v{version}/"
 MAX_SIZE = 200 * 1024 * 1024
 FIELDS = ("version", "file", "size", "sha256")

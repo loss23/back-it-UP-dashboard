@@ -28,6 +28,7 @@ assert "signed" in refused(made(other)); t = json.loads(made()); t["sha256"] = "
 assert "different" in refused(made(), want="1.5.0") and "already" in refused(made(), have="1.4.0") and "already" in refused(made(), have="1.10.0")
 for c in ({"file": "..\\evil.exe"}, {"file": "a.bat"}, {"size": -1}, {"size": 10 ** 12}, {"size": True}, {"sha256": "A" * 64}): assert refused(made(**c)), c
 assert all(refused(x) for x in ("", "[]", "{}", "null", '{"signature":"zz"}'))
-try: u.check(made(), "1.4.0", "1.3.0"); raise SystemExit("placeholder key accepted something")
-except u.UpdateError: pass
+for public in (u.PUBLIC_KEY, "0" * 64):                                  # the real key knows nothing of this one, and no key means no updates
+    try: u.check(made(), "1.4.0", "1.3.0", public); raise SystemExit("accepted a stranger's update")
+    except u.UpdateError: pass
 a = time.time(); u.check(made(), "1.4.0", "1.3.0", raw(key).hex()); print("UPDATE CHECK OK, %.0f ms" % (1000 * (time.time() - a)))
