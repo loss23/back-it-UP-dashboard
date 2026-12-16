@@ -172,7 +172,7 @@ function cleanInfo(info, t) {
     dest: text(info.dest, 260), keep_days: count(info.keep_days, 3650), schedule: text(info.schedule, 10),
     excludes: count(info.excludes, 10000), free: info.free == null ? null : count(info.free), admin: Boolean(info.admin),
     service: Boolean(info.service), update_error: text(info.update_error, 300),
-    size: info.size == null ? null : count(info.size), doing: ["test", "restore"].includes(info.doing) ? info.doing : "backup",
+    size: info.size == null ? null : count(info.size), single: info.single === true, file: info.file == null ? null : count(info.file), doing: ["test", "restore"].includes(info.doing) ? info.doing : "backup",
     disks: (Array.isArray(info.disks) ? info.disks : []).slice(0, 8).map((d) => ({ name: text(d?.name, 80) || "A drive", why: text(d?.why, 80) })),
     restore: r && typeof r === "object" ? { finished: t - count(r.age, 400 * DAY), status: ["ok", "skipped", "cancelled"].includes(r.status) ? r.status : "failed",
       to: text(r.to, 260), files: count(r.files), skipped: count(r.skipped), reason: text(r.reason, 300) } : null,

@@ -22,7 +22,7 @@ jobs:
         timeout-minutes: 8
         run: |
           $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
-          python tests/test_update.py; python tests/test_ransomware.py; python tests/test_service.py; python tests/test_restore.py; python tests/test_snapshot_windows.py
+          python tests/test_update.py; python tests/test_ransomware.py; python tests/test_service.py; python tests/test_restore.py; python tests/test_file.py; python tests/test_single.py; python tests/test_snapshot_windows.py
       - name: Setup program
         run: |
           $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true

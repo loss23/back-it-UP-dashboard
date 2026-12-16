@@ -19,6 +19,8 @@ What ends up in the destination:
         history/<date_time>/C/...     older versions, and files you have since deleted
         logs/<date_time>.log          what happened, including every skipped file
 
+or, with --single, everything in one compressed and encrypted file, <computer>.den (see den_file.py).
+
 Exit codes: 0 = everything copied, 1 = finished but some files were skipped, 2 = failed.
 """
 import argparse
@@ -36,6 +38,7 @@ import random
 import re
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -43,6 +46,7 @@ import threading
 import time
 import types
 
+import den_file
 import den_update
 
 WINDOWS = os.name == "nt"
@@ -54,7 +58,7 @@ CHUNK = 4 * 1024 * 1024
 SPARE_BYTES = 500 * 1024 * 1024       # always leave this much free on the destination
 MTIME_SLACK = 2.0                     # FAT/exFAT drives store times in 2-second steps
 APP = "SmartFox Den"
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 COMPANY = "SmartFox Solutions"
 PLACE = "Decatur, Alabama"
 PHONE, EMAIL, SITE = "256-301-9993", "support@smartfox.us", "smartfox.us"
@@ -86,6 +90,8 @@ INBOX = os.path.join(DATA or USER_DIR, "inbox")                    # anyone may 
 STATUS = os.path.join(HOME_DIR, "status.json")
 SETTINGS = os.path.join(HOME_DIR, "settings.json")
 LAST_RUN = os.path.join(HOME_DIR, "last_run.json")
+FILE_NOTES = os.path.join(PRIVATE, "one-file")                     # logs and lists for a backup in one file
+FILE_LOCK = os.path.join(PRIVATE, "file_key.json")                 # its key, so backups need no password
 
 # A pattern with a slash matches a full path; one without matches any file or folder name.
 if WINDOWS:
@@ -100,8 +106,8 @@ else:
                    "/swapfile", "/swap.img", "lost+found"]
 
 
-class BackupError(Exception):
-    """Stops the whole run. Problems with single files are logged and skipped instead."""
+# Stops the whole run. Problems with single files are logged and skipped instead.
+BackupError = den_file.FileProblem
 
 
 class Cancelled(Exception):
@@ -166,6 +172,28 @@ def backup_root(dest):
         return long_path(dest)
     host = re.sub(r"[^A-Za-z0-9._-]", "_", platform.node() or "computer")
     return long_path(os.path.join(dest, PREFIX + host))
+
+
+def in_one_file(place):
+    return str(place or "").lower().endswith(den_file.SUFFIX)
+
+
+def den_path(dest):
+    """The backup file of this PC in a folder, or the file itself."""
+    if in_one_file(dest):
+        return long_path(dest)
+    return long_path(os.path.join(dest, os.path.basename(backup_root(os.path.join(dest, "x")))[len(PREFIX):] + den_file.SUFFIX))
+
+
+def place_of(cfg):
+    """Where the backup is: a .den file, or the folder that PC-Backup-... is in."""
+    dest = cfg.get("dest") or ""
+    return show(den_path(dest)) if dest and cfg.get("single") else dest
+
+
+def notes_of(place):
+    """The folder with the logs and warnings of a backup."""
+    return FILE_NOTES if in_one_file(place) else backup_root(place)
 
 
 def is_admin():
@@ -404,6 +432,7 @@ class Job:
         self.links = self.online_only = self.errors = 0
         self.quiet = False            # the first pass only counts
         self.aliases = []             # (snapshot folder, the real folder it shows)
+        self.opener = open            # a backup in one file brings its own
 
     def real(self, path):
         """The path as the person knows it, also when it was read from a snapshot."""
@@ -444,6 +473,9 @@ class Job:
             if fnmatch.fnmatchcase(path if os.sep in pattern else name, pattern):
                 return True
         # Never back up a backup.
+        if name.endswith((".den", ".den.new")):
+            with contextlib.suppress(OSError), open(entry.path, "rb") as f:
+                return f.read(8) == den_file.MAGIC
         return entry.name.startswith(PREFIX) and os.path.isfile(os.path.join(entry.path, MARKER))
 
     def walk(self, top):
@@ -519,7 +551,7 @@ class Job:
         digest = hashlib.sha256() if self.verify else None
         started_at = self.done_bytes
         try:
-            with open(src, "rb") as fin, open(temp, "wb") as fout:
+            with self.opener(src, "rb") as fin, open(temp, "wb") as fout:
                 while True:
                     self.check_cancel()
                     block = fin.read(CHUNK)
@@ -592,7 +624,9 @@ class Backup(Job):
             raise BackupError("Choose where the backup should go first.")
         if not os.path.isdir(dest):
             raise BackupError(f"Cannot find {dest}. Is the drive connected?")
-        self.root = backup_root(dest)
+        self.dest = dest
+        self.root = self._notes()
+        self.shown = self._shown()
         self.latest = os.path.join(self.root, "latest")
         self.temp = os.path.join(self.root, "partial.tmp")
         self.keep_days = keep_days
@@ -607,12 +641,43 @@ class Backup(Job):
             if not os.path.isdir(source):
                 self.missing.append(source)
                 continue
-            if contains(show(self.root), source):
+            if contains(self.shown, source):
                 raise BackupError(f"{source} is inside the backup itself.")
             if not any(contains(s, source) for s in self.sources):
                 self.sources.append(source)
         if not self.sources:
             raise BackupError(f"Cannot find {', '.join(self.missing)}, which is set to be backed up.")
+
+    # What differs between a folder of plain files and one file (see FileBackup).
+
+    def _notes(self):
+        return backup_root(self.dest)
+
+    def _shown(self):
+        return show(self.root)
+
+    def _place(self):
+        return self.root if os.path.isdir(self.root) else os.path.dirname(self.root)
+
+    def _old(self, source, rel):
+        return self.listing(os.path.join(self.latest, mirror_name(source), rel))
+
+    def _short(self, free):
+        return self.total_bytes + SPARE_BYTES - free
+
+    def _store(self, top, source):
+        self._mirror(top, os.path.join(self.latest, mirror_name(source)), mirror_name(source))
+
+    def _prepare(self):
+        marker = load_json(os.path.join(self.root, MARKER)) or {"pruned": ""}
+        if INSTALLED and WINDOWS and not marker.get("closed") and not share_of(show(self.root)):
+            # The service copies everyone's files, so only administrators may open the backup.
+            # This also keeps ransomware run by an ordinary user away from it.
+            code, _ = tool("icacls.exe", show(self.root), "/inheritance:r", "/grant:r",
+                           f"{SYSTEM}:(OI)(CI)F", f"{ADMINS}:(OI)(CI)F", "/Q")
+            marker["closed"] = not code
+        save_json(os.path.join(self.root, MARKER),
+                  {**marker, "computer": platform.node(), "version": 1})
 
     def run(self):
         with single_run(), stay_awake():
@@ -620,15 +685,7 @@ class Backup(Job):
                 return self._run()
             try:
                 os.makedirs(os.path.join(self.root, "logs"), exist_ok=True)
-                marker = load_json(os.path.join(self.root, MARKER)) or {"pruned": ""}
-                if INSTALLED and WINDOWS and not marker.get("closed") and not share_of(show(self.root)):
-                    # The service copies everyone's files, so only administrators may open the backup.
-                    # This also keeps ransomware run by an ordinary user away from it.
-                    code, _ = tool("icacls.exe", show(self.root), "/inheritance:r", "/grant:r",
-                                   f"{SYSTEM}:(OI)(CI)F", f"{ADMINS}:(OI)(CI)F", "/Q")
-                    marker["closed"] = not code
-                save_json(os.path.join(self.root, MARKER),
-                          {**marker, "computer": platform.node(), "version": 1})
+                self._prepare()
                 self.logfile = open(os.path.join(self.root, "logs", self.stamp + ".log"),
                                     "w", encoding="utf-8")
             except OSError as exc:
@@ -654,17 +711,17 @@ class Backup(Job):
                 with contextlib.suppress(OSError):
                     save_json(LAST_RUN, {
                         "when": dt.datetime.now().isoformat(" ", "minutes"), "result": outcome,
-                        "copied": self.copied, "skipped": self.errors, "dest": show(self.root),
+                        "copied": self.copied, "skipped": self.errors, "dest": self.shown,
                         "alarm": self.alarm})
 
     def _run(self):
-        self.log("Backing up " + ", ".join(self.sources) + " to " + show(self.root))
+        self.log("Backing up " + ", ".join(self.sources) + " to " + self.shown)
         for source in self.missing:    # one unplugged drive should not stop the others
             self.problem(source, OSError("not connected; its existing backup was kept"))
         for drive in internal_drives():
             if not any(contains(s, drive) or contains(drive, s) for s in self.sources):
                 self.log(f"Note: {drive} is not included.")
-        if os.stat(self.root if os.path.isdir(self.root) else os.path.dirname(self.root)).st_dev \
+        if os.stat(self._place()).st_dev \
                 in [os.stat(s).st_dev for s in self.sources]:
             self.log("WARNING: the backup is on the same drive as the files. "
                      "If that drive fails, both are lost.")
@@ -686,10 +743,10 @@ class Backup(Job):
         files = changed = 0
         watch = ChangeWatch()
         for source in self.sources:
-            top, mirror = tops[source], os.path.join(self.latest, mirror_name(source))
+            top = tops[source]
             for rel, found, present in self.walk(top):
                 try:
-                    old = self.listing(os.path.join(mirror, rel))
+                    old = self._old(source, rel)
                 except OSError:
                     old = {}
                 files += len(found)
@@ -702,11 +759,10 @@ class Backup(Job):
                 self._scan_tick(files)
         self.quiet = False
 
-        base = self.root if os.path.isdir(self.root) else os.path.dirname(self.root)
-        free = shutil.disk_usage(base).free
+        free = shutil.disk_usage(self._place()).free
         self.log(f"{files:,} files found, {changed:,} to copy ({human(self.total_bytes)}). "
                  f"{human(free)} free.")
-        short = self.total_bytes + SPARE_BYTES - free
+        short = self._short(free)
         if short > 0:
             self.alarm = watch.verdict()
             if self.alarm and not self.dry_run:
@@ -725,8 +781,7 @@ class Backup(Job):
             hold_history(self.root, self.alarm)
 
         for source in self.sources:
-            self._mirror(tops[source], os.path.join(self.latest, mirror_name(source)),
-                         mirror_name(source))
+            self._store(tops[source], source)
         self._prune()
         self._progress(1, 1, "Done")
         self.log(f"Done. {self.copied:,} copied ({human(self.done_bytes)}), "
@@ -837,6 +892,259 @@ class Backup(Job):
                 shutil.rmtree(os.path.join(base, name), onerror=force)
 
 
+# ---------------------------------------------------------------- everything in one file
+
+def load_lock():
+    """(lock, key) of this PC's backup file, or (None, None) when no password has been set."""
+    saved = load_json(FILE_LOCK)
+    try:
+        key = base64.b64decode(saved["key"])
+        return saved["lock"], dpapi(key, False) if WINDOWS else key
+    except (KeyError, TypeError, OSError, ValueError):
+        return None, None
+
+
+def save_lock(lock, key):
+    save_json(FILE_LOCK, {"lock": lock, "key": base64.b64encode(dpapi(key, True) if WINDOWS else key).decode()})
+    if not WINDOWS:
+        os.chmod(FILE_LOCK, 0o600)
+
+
+def key_of(path, password=None):
+    """The key of a backup file: with its password, or as saved on this PC."""
+    try:
+        lock = den_file.read_lock(path)
+    except FileNotFoundError:
+        raise BackupError(f"No backup found in {show(path)}.")
+    except OSError as exc:
+        raise BackupError(f"Cannot open {show(path)}: {exc.strerror or exc}")
+    if password is not None:
+        return den_file.unlock(lock, password)
+    saved, key = load_lock()
+    if not saved or saved["id"] != lock["id"]:
+        raise den_file.WrongPassword("This backup file needs its password.")
+    return key
+
+
+class FileBackup(Backup):
+    """The same backup, kept in one compressed and encrypted file."""
+    SAVE_EVERY = 600                  # seconds; what an interrupted backup can lose
+
+    def __init__(self, *args, **kw):
+        self.den, self.ids = None, {}
+        super().__init__(*args, **kw)
+        self.lock, self.key = load_lock()
+        if not self.lock:
+            raise BackupError("The backup file has no password yet. Open SmartFox Den on this PC, press Change settings, and then "
+                              "Back up now.")
+
+    def _notes(self):
+        return FILE_NOTES
+
+    def _shown(self):
+        return show(den_path(self.dest))
+
+    def _place(self):
+        return os.path.dirname(den_path(self.dest))
+
+    def _prepare(self):
+        pass
+
+    def _short(self, free):           # how well it compresses is only known afterwards
+        return SPARE_BYTES - free
+
+    def _run(self):
+        if self.dry_run:
+            return super()._run()
+        path = den_path(self.dest)
+        fresh = not os.path.exists(path)
+        try:
+            self.den = den_file.Writer(path, self.lock, self.key, os.path.join(FILE_NOTES, "write.db"), self.stamp,
+                                       self.verify, SPARE_BYTES)
+            self.stamp = self.den.stamp        # moved on if an earlier backup already has this time
+        except OSError as exc:
+            raise BackupError(f"Cannot open {show(path)}: {exc.strerror or exc}")
+        if fresh and INSTALLED and WINDOWS and not share_of(show(path)):
+            tool("icacls.exe", show(path), "/inheritance:r", "/grant:r", f"{SYSTEM}:F", f"{ADMINS}:F", "/Q")
+        self.save_at = time.monotonic() + self.SAVE_EVERY
+        try:
+            return super()._run()
+        except (Cancelled, BackupError):
+            with contextlib.suppress(BackupError, OSError, sqlite3.Error):
+                self.den.save()       # the next backup goes on from here
+            raise
+        finally:
+            self.den.close()
+            self.den = None
+
+    def _folder(self, source, rel, make=False):
+        """The id of a folder in the backup, or None. Folders come after the ones they are in."""
+        place = mirror_name(source) + (os.sep + rel if rel else "")
+        if place in self.ids:
+            return self.ids[place]
+        up, _, name = place.rpartition(os.sep)
+        parent = den_file.TOP
+        if rel:
+            parent = self._folder(source, os.path.dirname(rel), make)
+        elif up:
+            for part in up.split(os.sep):
+                parent = parent if parent is None else self._step(parent, part, make)
+        found = None if parent is None else self._step(parent, name, make)
+        if found is not None:
+            self.ids[place] = found
+        return found
+
+    def _step(self, parent, name, make):
+        if make:
+            return self.den.make_folder(parent, name)
+        row = self.den.db.execute("SELECT id FROM dirs WHERE parent = ? AND key = ? AND gone = ''",
+                                  (parent, os.path.normcase(name))).fetchone()
+        return row and row[0]
+
+    def _old(self, source, rel):
+        folder = self._folder(source, rel) if self.den else None
+        return {} if folder is None else self.den.current(folder)
+
+    def _blocks(self, src, count):
+        with open(src, "rb") as f:
+            while True:
+                self.check_cancel()
+                block = f.read(den_file.CHUNK)
+                if not block:
+                    return
+                count[0] += len(block)
+                self.done_bytes += len(block)
+                self.tick(self.real(src))
+                yield block
+
+    def _store(self, top, source):
+        den = self.den
+
+        def copied():
+            self.copied += 1
+
+        for rel, files, present in self.walk(top):
+            before = self._folder(source, rel)
+            old = {} if before is None else den.current(before)
+            if not rel and not present and old:
+                self.problem(top, OSError("it is empty now; kept the existing backup"))
+                continue
+            folder = self._folder(source, rel, make=True)
+            names = {os.path.normcase(n) for n in files}
+            for key, item in old.items():
+                # Gone, a folder that is a file now, or a file that is a folder now.
+                if key not in present or item[1] and key in names or not item[1] and key not in names \
+                        and os.path.isdir(os.path.join(top, rel, item[0])):
+                    self.archived += den.remove(item)
+            for name, info in files.items():
+                self.check_cancel()
+                item = old.get(os.path.normcase(name))
+                if item and item[1]:
+                    item = None
+                if self.same(item, info):
+                    self.unchanged += 1
+                    continue
+                src, count = os.path.join(top, rel, name), [0]
+                try:
+                    den.add(folder, name, info, self._blocks(src, count), item, copied)
+                    self.archived += bool(item)
+                except OSError as exc:
+                    self.done_bytes -= count[0]
+                    self.problem(src, exc)
+            if time.monotonic() > self.save_at:
+                den.save()
+                self.save_at = time.monotonic() + self.SAVE_EVERY
+
+    def _prune(self):
+        if history_held(self.root):
+            self.log("Older versions are not being cleaned up, because of the unusual changes.")
+        elif self.keep_days > 0:
+            count = self.den.prune((dt.datetime.now() - dt.timedelta(days=self.keep_days)).strftime(STAMP))
+            if count:
+                self.log(f"Removed {count:,} old versions (older than {self.keep_days} days)")
+        self._progress(1, 1, "Saving")
+        self.den.save(done=True)
+        self.log(f"The backup file is now {human(os.path.getsize(den_path(self.dest)))}.")
+        before = backup_root(self.dest)
+        if os.path.isdir(os.path.join(before, "latest")):
+            self.log(f"Note: {show(before)} is the older backup in a folder. It is not used any more. Delete it once you "
+                     "have tested a restore.")
+
+
+def backup_job(cfg, **hooks):
+    return (FileBackup if cfg.get("single") else Backup)(**engine_args(cfg), **hooks)
+
+
+class FileView:
+    """A backup in one file, to look in and restore from. The same use as View, and exact for earlier backups."""
+
+    def __init__(self, path, when="", password=None, use=""):
+        self.path, key = den_path(path), key_of(den_path(path), password)
+        # A list that is looked at often is kept. The others get a name of their own, so they never meet.
+        self.cache = os.path.join(FILE_NOTES, (use or "read-" + os.urandom(6).hex()) + ".db")
+        self.keep = bool(use)
+        try:
+            self.reader = den_file.Reader(self.path, key, self.cache, when)
+        except OSError as exc:
+            raise BackupError(f"Cannot open {show(self.path)}: {exc.strerror or exc}")
+        self.logs = os.path.join(FILE_NOTES, "logs")
+        self.open = self.reader.open
+        if when and when not in self.reader.points(9999):
+            self.close()
+            raise BackupError("That backup is too old to go back to, or it did not finish.")
+
+    def label(self, only):
+        return show(self.path) + (f", {only}" if only else "")
+
+    def times(self):
+        return self.reader.points()
+
+    def holds(self, path):
+        return False
+
+    def alive(self):
+        return os.path.isfile(self.path)
+
+    def find(self, parts):
+        folder, rel = den_file.TOP, ""
+        for depth, part in enumerate(parts, 1):
+            below = self.reader.child(folder, os.path.normcase(part))
+            if not below:
+                file = self.reader.file(folder, os.path.normcase(part)) if depth == len(parts) else None
+                return None, file and (file[0].name, file[0], file[1])
+            folder, rel = below[0], os.path.join(rel, below[1])
+        return [(folder, rel)], None
+
+    def listing(self, folders, problem=None):
+        (ident, rel), found = folders[0], {}
+        below, files = self.reader.folder(ident)
+        for name, entry, info in files:
+            entry.name = os.path.join(rel, name)
+            found[os.path.normcase(name)] = (name, None, entry, info)
+        day = types.SimpleNamespace(st_size=0, st_mtime=0)
+        for name, inside in below:
+            found[os.path.normcase(name)] = (name, [(inside, os.path.join(rel, name))], None, day)
+        return found
+
+    def repair(self, entries):
+        """Let the next backup copy these again."""
+        lock, key = load_lock()
+        with den_file.Writer(self.path, lock, key, os.path.join(FILE_NOTES, "write.db"), dt.datetime.now().strftime(STAMP)) as den:
+            den.copy_again([e.ident for e in entries])
+            den.save()
+
+    def close(self):
+        self.reader.close()
+        if not self.keep:
+            for name in (self.cache, self.cache + ".json"):
+                with contextlib.suppress(OSError):
+                    os.remove(name)
+
+
+def open_view(place, when="", password=None, use=""):
+    return FileView(place, when, password, use) if in_one_file(place) else View(backup_root(place or ""), when)
+
+
 def safe_parts(path):
     """Split a path inside the backup, refusing anything that could lead out of it."""
     parts = [p for p in re.split(r"[\\/]+" if WINDOWS else "/+", path or "") if p not in ("", ".")]
@@ -864,6 +1172,29 @@ class View:
                 later = sorted(n for n in os.listdir(os.path.join(root, "history")) if is_stamp(n) and n > when)
                 self.tops = [os.path.join(root, "history", n) for n in later] + self.tops
 
+        self.open, self.logs = open, os.path.join(root, "logs")
+
+    def label(self, only):
+        return show(os.path.join(self.root, "latest", only))
+
+    def times(self):
+        return self.points(self.root)
+
+    def holds(self, path):
+        return contains(show(self.root), show(path))
+
+    def alive(self):
+        return os.path.isdir(self.root)
+
+    def repair(self, paths):
+        """Let the next backup copy these again."""
+        for path in paths:
+            with contextlib.suppress(OSError):     # the date no longer fits, so it counts as changed
+                os.utime(path, (86400, 86400))
+
+    def close(self):
+        pass
+
     @staticmethod
     def points(root, limit=60):
         """Times of finished backups that can still be put back, newest first."""
@@ -886,7 +1217,7 @@ class View:
         return found
 
     def find(self, parts):
-        """(folders that together make this folder, or None; the file, or None)"""
+        """(folders that together make this folder, or None; the file as (name, path, stat), or None)"""
         folders = [t for t in self.tops if os.path.isdir(t)]
         for depth, part in enumerate(parts, 1):
             here = [os.path.join(f, part) for f in folders if os.path.lexists(os.path.join(f, part))]
@@ -894,7 +1225,7 @@ class View:
             if not here:
                 return None, None
             if not os.path.isdir(here[0]):
-                return None, here[0] if depth == len(parts) else None
+                return None, (os.path.basename(here[0]), here[0], os.lstat(here[0])) if depth == len(parts) else None
             folders = [p for p in here if os.path.isdir(p)]
         return folders, None
 
@@ -940,17 +1271,18 @@ def is_link(path):
 class Restore(Job):
     doing = "restore"
 
-    def __init__(self, dest, to, only="", overwrite=False, when="", flat=False, **kw):
+    def __init__(self, dest, to, only="", overwrite=False, when="", flat=False, password=None, **kw):
         super().__init__(**kw)
-        self.root = backup_root(dest)
         parts = safe_parts(only)
         self.only = os.path.join(*parts) if parts else ""
         self.to, self.overwrite, self.kept, self.flat = to, overwrite, 0, flat
-        self.view = View(self.root, when)
+        self.view = open_view(dest, when, password)
+        self.opener = self.view.open
         self.folders, self.file = self.view.find(parts)
         if not self.folders and not self.file:
+            self.view.close()
             raise BackupError(f"{only} is not in the backup.")
-        if contains(show(self.root), show(to)):
+        if self.view.holds(to):
             raise BackupError("Restore to a folder outside the backup.")
 
     def target(self):
@@ -963,7 +1295,7 @@ class Restore(Job):
     def tree(self):
         """Yield (relative folder, {name: (path, stat)})."""
         if self.file:
-            yield "", {os.path.basename(self.file): (self.file, os.lstat(self.file))}
+            yield "", {self.file[0]: self.file[1:]}
             return
         stack = [("", self.folders)]
         while stack:
@@ -974,8 +1306,8 @@ class Restore(Job):
             stack.extend((os.path.join(rel, name), below) for name, below, _, _ in items if below)
 
     def run(self):
-        with single_run(), stay_awake():
-            self.log(f"Restoring {show(os.path.join(self.root, 'latest', self.only))} to {self.to}")
+        with single_run(), stay_awake(), contextlib.closing(self.view):
+            self.log(f"Restoring {self.view.label(self.only)} to {self.to}")
             self.quiet = True
             for _, files in self.tree():
                 self.total_bytes += sum(info.st_size for _, info in files.values())
@@ -1030,20 +1362,22 @@ class RestoreTest(Job):
 
     def __init__(self, dest, sources, **kw):
         super().__init__(**kw)
-        self.root, self.sources, self.compared = backup_root(dest), sources, 0
+        self.sources, self.compared, self.bad = sources, 0, []
+        self.view = open_view(dest)
+        self.opener = self.view.open
 
     def choose(self):
         """Every file has the same chance, however many there are."""
-        chosen, seen, latest = [], 0, os.path.join(self.root, "latest")
+        chosen, seen = [], 0
         for source in self.sources:
-            parts = [p for p in mirror_name(source).split(os.sep) if p]
-            stack = [("", [os.path.join(latest, *parts)])]
+            top, _ = self.view.find([p for p in mirror_name(source).split(os.sep) if p])
+            if not top:
+                continue                    # a drive that has never been connected
+            stack = [("", top)]
             while stack:
                 self.check_cancel()
                 rel, folders = stack.pop()
-                if not rel and not os.path.isdir(folders[0]):
-                    continue                # a drive that has never been connected
-                for name, below, path, info in View.listing(folders, self.problem).values():
+                for name, below, path, info in self.view.listing(folders, self.problem).values():
                     if below:
                         stack.append((os.path.join(rel, name), below))
                     elif info.st_size <= self.EACH:
@@ -1084,10 +1418,11 @@ class RestoreTest(Job):
 
     def run(self):
         folder = os.path.join(PRIVATE, "restore-test")
-        with single_run(), stay_awake():
+        with single_run(), stay_awake(), contextlib.closing(self.view):
             shutil.rmtree(folder, ignore_errors=True)
             os.makedirs(folder)
-            log = os.path.join(self.root, "logs", dt.datetime.now().strftime(STAMP) + "-restore-test.log")
+            os.makedirs(self.view.logs, exist_ok=True)
+            log = os.path.join(self.view.logs, dt.datetime.now().strftime(STAMP) + "-restore-test.log")
             try:
                 with open(log, "w", encoding="utf-8") as self.logfile:
                     self.log("Testing whether files can be restored...")
@@ -1119,14 +1454,15 @@ class RestoreTest(Job):
             except OSError as exc:
                 if exc.errno == errno.ENOSPC:
                     raise BackupError("The test needs more free space on this PC.")
-                if not os.path.isdir(self.root):
+                if not self.view.alive():
                     raise BackupError("The destination disappeared. Was the drive unplugged?")
                 self.problem(path, exc)
-                with contextlib.suppress(OSError):     # a new date makes the next backup copy it again
-                    os.utime(path, (info.st_atime, 86400))
+                self.bad.append(path)
             finally:
                 with contextlib.suppress(OSError):
                     os.remove(temp)
+        if self.bad:
+            self.view.repair(self.bad)
         self.log(f"Restore test: {self.copied:,} files restored, {self.compared:,} of them identical to the "
                  f"originals on this PC, {self.errors:,} with a problem.")
 
@@ -1556,20 +1892,21 @@ def disconnect_dashboard():
 
 def backup_info():
     """What the dashboard shows about this PC. Never file names."""
-    cfg, free, size, hold = load_json(SETTINGS), None, None, {}
+    cfg, free, size, hold, file = load_json(SETTINGS), None, None, {}, None
     if INSTALLED:                     # the service noted these while the backup drive was connected
         seen = load_json(SEEN)
-        free, size, hold = seen.get("free"), seen.get("size"), seen.get("hold") or {}
+        free, size, hold, file = seen.get("free"), seen.get("size"), seen.get("hold") or {}, seen.get("file")
     elif cfg.get("dest"):
         with contextlib.suppress(OSError, TypeError):
             size, _, free = shutil.disk_usage(cfg["dest"])
-            hold = open_hold(backup_root(cfg["dest"]))
+            hold = open_hold(notes_of(place_of(cfg)))
 
     def aged(path):                   # how long ago, because this PC's clock may be wrong
         note = load_json(path)
         return {**note, "age": max(0, round(time.time() - note.pop("when", 0)))} if note.get("id") else None
 
     return {"sources": cfg.get("sources", []), "dest": cfg.get("dest", ""), "free": free, "size": size,
+            "single": bool(cfg.get("single")), "file": file if cfg.get("single") else None,
             "disks": load_json(DISKS).get("bad", []), "test": aged(TESTED), "restore": aged(RESTORED),
             "keep_days": cfg.get("keep_days", 30), "excludes": len(cfg.get("exclude", [])),
             "schedule": load_json(SCHEDULE).get("time", ""), "admin": is_admin(), "service": INSTALLED,
@@ -1704,13 +2041,13 @@ def look_inside(dest, args):
     path, when = args.get("path") or "", args.get("when") or ""
     if not isinstance(path, str) or not isinstance(when, str) or len(path) > 1000:
         raise BackupError("That is not a folder in the backup.")
-    root = backup_root(dest or "")
-    view, parts = View(root, when), safe_parts(path)
-    folders, _ = view.find(parts)
-    if not folders:
-        raise BackupError("That folder is not in the backup.")
-    problems, items, room, more = [], [], 40_000, False
-    found = view.listing(folders, lambda path, exc: problems.append(exc))
+    parts, problems, items, room, more = safe_parts(path), [], [], 40_000, False
+    with contextlib.closing(open_view(dest, when, use="look")) as view:
+        folders, _ = view.find(parts)
+        if not folders:
+            raise BackupError("That folder is not in the backup.")
+        found = view.listing(folders, lambda path, exc: problems.append(exc))
+        points = view.times()
     if problems and not found:
         raise BackupError("The backup could not be read.")
     for name, below, _, info in sorted(found.values(), key=lambda i: (not i[1], i[0].lower())):
@@ -1720,7 +2057,7 @@ def look_inside(dest, args):
             more = True
             break
         items.append(item)
-    return {"path": "/".join(parts), "when": when, "items": items, "more": more, "points": View.points(root)}
+    return {"path": "/".join(parts), "when": when, "items": items, "more": more, "points": points}
 
 
 def owner_of(path):
@@ -1941,7 +2278,7 @@ class Service:
         try:
             with connected(cfg.get("dest")):
                 try:
-                    job = self.job = Backup(**engine_args(cfg), cancel=self.cancel, log=self.say, progress=self.tick)
+                    job = self.job = backup_job(cfg, cancel=self.cancel, log=self.say, progress=self.tick)
                     status = "skipped" if job.run() else "ok"
                 finally:
                     self.look(cfg)
@@ -1982,14 +2319,15 @@ class Service:
         self.reporter.wake.set()
         try:
             with connected(cfg.get("dest")):
-                if not os.path.isdir(os.path.join(backup_root(cfg.get("dest") or ""), "latest")):
+                if not (os.path.isfile(den_path(cfg["dest"])) if cfg.get("single") else
+                        os.path.isdir(os.path.join(backup_root(cfg.get("dest") or ""), "latest"))):
                     raise BackupError(f"Cannot find the backup in {cfg.get('dest')}. Is the drive connected?")
-                job = self.job = RestoreTest(cfg["dest"], cfg.get("sources") or default_sources(cfg["dest"]),
+                job = self.job = RestoreTest(place_of(cfg), cfg.get("sources") or default_sources(cfg["dest"]),
                                              cancel=self.cancel, log=self.say, progress=self.tick)
                 if job.run():
                     reason = (f"{job.errors:,} of the files or folders tried could not be restored correctly. "
                               "The next backup copies them again. Their names are in the newest restore-test log "
-                              "inside the backup")
+                              + (f"in {FILE_NOTES}" if cfg.get("single") else "inside the backup"))
         except Cancelled:
             self.say("The restore test was stopped.")
             return
@@ -2019,7 +2357,7 @@ class Service:
         try:
             with connected(cfg.get("dest")):
                 to = new_restore_folder()
-                job = self.job = Restore(cfg["dest"], to, path, when=when, flat=True, cancel=self.cancel,
+                job = self.job = Restore(place_of(cfg), to, path, when=when, flat=True, cancel=self.cancel,
                                          log=self.say, progress=self.tick)
                 status = "skipped" if job.run() else "ok"
         except Cancelled:
@@ -2052,7 +2390,8 @@ class Service:
         """Remember what can only be seen while the backup drive is connected."""
         with contextlib.suppress(OSError, BackupError):
             size, _, free = shutil.disk_usage(cfg["dest"])
-            save_json(SEEN, {"free": free, "size": size, "hold": open_hold(backup_root(cfg["dest"]))})
+            save_json(SEEN, {"free": free, "size": size, "hold": open_hold(notes_of(place_of(cfg))),
+                             "file": os.path.getsize(den_path(cfg["dest"])) if cfg.get("single") else None})
 
     def check_drives(self):
         """Once a day, and an hour later if Windows did not answer."""
@@ -2084,9 +2423,9 @@ class Service:
             self.start(self.test)
             return "Started"
         if kind == "browse":
-            dest = load_json(SETTINGS).get("dest")
-            with connected(dest):
-                return look_inside(dest, args)
+            cfg = load_json(SETTINGS)
+            with connected(cfg.get("dest")):
+                return look_inside(place_of(cfg), args)
         if kind == "restore":
             path, when = args.get("path"), args.get("when") or ""
             if not isinstance(path, str) or not isinstance(when, str) or len(path) > 1000 or not safe_parts(path):
@@ -2096,7 +2435,7 @@ class Service:
         if kind == "clear_alarm":
             cfg = load_json(SETTINGS)
             with connected(cfg.get("dest")):
-                clear_hold(backup_root(cfg.get("dest") or ""))
+                clear_hold(notes_of(place_of(cfg)))
                 self.look(cfg)
             return f"Cleared. Clean-up starts again in {CALM_DAYS} days"
         if kind == "update":
@@ -2205,6 +2544,10 @@ class Service:
         os.makedirs(INBOX, exist_ok=True)
         self.after_update()
         shutil.rmtree(os.path.join(PRIVATE, "restore-test"), ignore_errors=True)     # after a power cut
+        with contextlib.suppress(OSError):
+            for name in os.listdir(FILE_NOTES):
+                if name.startswith("read-"):
+                    os.remove(os.path.join(FILE_NOTES, name))
         if WINDOWS:
             with contextlib.suppress(Exception):
                 Snapshots.forget_old()
@@ -3083,12 +3426,67 @@ def space_style(tk, ttk, win):
 class RestoreFrom:
     """A restore that stays signed in to the network share while it runs."""
 
-    def __init__(self, source, to, hooks):
-        self.source, self.to, self.hooks = source, to, hooks
+    def __init__(self, source, to, hooks, password=None):
+        self.source, self.to, self.hooks, self.password = source, to, hooks, password
 
     def run(self):
         with connected(self.source) if INSTALLED else contextlib.nullcontext():
-            return Restore(self.source, self.to, **self.hooks).run()
+            return Restore(self.source, self.to, password=self.password, **self.hooks).run()
+
+
+def password_window(tk, ttk, parent, scale, font, question=None):
+    """Ask for the password of a backup file. Without a question it is for a new one. Returns it, or None."""
+    win, answer = tk.Toplevel(parent, bg=SPACE), []
+    win.withdraw()
+    win.title("Backup password")
+    win.resizable(False, False)
+    if WINDOWS:
+        title_bar(tk, win, scale, font, win.destroy, "Backup password", "", main=False)
+    else:
+        win.transient(parent)
+    box = ttk.Frame(win, padding=(20, 14, 20, 16))
+    box.pack(fill="both", expand=True)
+    box.columnconfigure(1, weight=1)
+    ttk.Label(box, justify="left", wraplength=round(470 * scale), text=question or (
+        "Choose a password for the backup file. You need it to restore on another PC, for example when this one is "
+        "broken or stolen.\n\nWithout it nobody can open the backup, not even SmartFox. Keep it somewhere safe that is "
+        "not only on this PC.")).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
+    values = []
+    for row, label in enumerate(["Password"] if question else ["Password", "The same again"], 1):
+        values.append(tk.StringVar(win))
+        ttk.Label(box, text=label, style="Dim.TLabel").grid(row=row, column=0, sticky="w", padx=(0, 16), pady=5)
+        field = ttk.Entry(box, textvariable=values[-1], show="\u2022", width=40)
+        field.grid(row=row, column=1, sticky="ew", pady=5)
+        if row == 1:
+            first = field
+    note = tk.Label(box, text="" if question else "At least 12 characters. A few random words work well.", bg=SPACE, fg=DIM,
+                    font=font, anchor="w")
+    note.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 4))
+
+    def done(*_):
+        given = values[0].get()
+        if not question and len(given) < 12:
+            note.configure(text="Use at least 12 characters.", fg=RED)
+        elif given != values[-1].get():
+            note.configure(text="The two passwords are different.", fg=RED)
+        elif given:
+            answer.append(given)
+            win.destroy()
+
+    buttons = ttk.Frame(box)
+    buttons.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
+    ttk.Button(buttons, text="OK" if question else "Set password", style="Go.TButton", command=done).pack(side="left")
+    ttk.Button(buttons, text="Cancel", command=win.destroy).pack(side="left", padx=8)
+    win.bind("<Return>", done)
+    win.update_idletasks()
+    win.geometry(f"+{parent.winfo_rootx() + max(0, (parent.winfo_width() - win.winfo_reqwidth()) // 2)}"
+                 f"+{parent.winfo_rooty() + round(150 * scale)}")
+    win.deiconify()
+    win.lift()
+    win.grab_set()
+    first.focus_force()
+    parent.wait_window(win)
+    return answer[0] if answer else None
 
 
 def gui(hidden=False):
@@ -3219,8 +3617,13 @@ def gui(hidden=False):
               style="Dim.TLabel").grid(row=3, column=1, columnspan=2, sticky="w")
 
     label(4, "Old versions")
-    row4 = ttk.Frame(box)
-    row4.grid(row=4, column=1, columnspan=2, sticky="w", pady=5)
+    old = ttk.Frame(box)
+    old.grid(row=4, column=1, columnspan=2, sticky="w", pady=5)
+    row4 = ttk.Frame(old)
+    row4.pack(anchor="w")
+    # On for a new PC. One that already backs up to a folder keeps doing that until someone changes it.
+    single = tk.BooleanVar(value=saved.get("single", not saved.get("dest")))
+    ttk.Checkbutton(old, text="Keep the backup in one compressed file with a password", variable=single).pack(anchor="w", pady=(8, 0))
     ttk.Label(row4, text="Keep for").pack(side="left")
     ttk.Spinbox(row4, from_=0, to=3650, width=5, textvariable=keep).pack(side="left", padx=6)
     ttk.Label(row4, text="days (0 = forever)").pack(side="left")
@@ -3296,7 +3699,18 @@ def gui(hidden=False):
             raise BackupError("'Keep for' needs a whole number of days.")
         return {"dest": dest.get().strip(), "sources": sources, "keep_days": days,
                 "exclude": [p.strip() for p in exclude.get().split(";") if p.strip()],
-                "verify": verify.get()}
+                "verify": verify.get(), "single": single.get()}
+
+    def ask_password(question=None):
+        given = password_window(tk, ttk, win, scale, body_font, question)
+        if given is None:
+            raise BackupError("The backup file needs a password. Nothing was changed.")
+        return given
+
+    def check(cfg):
+        if cfg["single"]:
+            lock_for(den_path(cfg["dest"]), ask_password)
+        backup_job(cfg)
 
     def launch(make_job, restoring=False, quiet=False):
         cancel.clear()
@@ -3359,11 +3773,11 @@ def gui(hidden=False):
                 raise BackupError("Enter the user name and password for the NAS. Backups also run when nobody is signed "
                                   "in to Windows, so they cannot use your own connection to it.")
             with connected(cfg["dest"], sign_in):
-                Backup(**engine_args(cfg))
+                check(cfg)
             if share_of(cfg["dest"]):
                 save_share(*sign_in)
         else:
-            Backup(**engine_args(cfg))
+            check(cfg)
         save_json(SETTINGS, cfg)
         return cfg
 
@@ -3382,28 +3796,46 @@ def gui(hidden=False):
             show_window()
             messagebox.showerror(APP, str(exc))
             return
-        launch(lambda hooks: Backup(**engine_args(cfg), **hooks))
+        launch(lambda hooks: backup_job(cfg, **hooks))
 
     def start_restore():
         if locked:                    # the backup holds everyone's files
             elevate()
             return
-        source = dest.get().strip()
+        source, password = dest.get().strip(), None
         try:
             with connected(source):
-                found = source and os.path.isdir(os.path.join(backup_root(source), "latest"))
+                if source and single.get():
+                    source = show(den_path(source))
+                    found = os.path.isfile(source)
+                else:
+                    found = source and os.path.isdir(os.path.join(backup_root(source), "latest"))
+            if not found:
+                one = messagebox.askyesnocancel("Restore", "Is the backup one file that ends in .den?\n\nYes: choose the file.\n"
+                                                           "No: choose its PC-Backup-... folder.")
+                source = one is not None and (filedialog.askopenfilename(
+                    title="Which backup?", filetypes=[("SmartFox Den backup", "*.den")]) if one else
+                    filedialog.askdirectory(title="Which backup? Choose its PC-Backup-... folder"))
+                if not source:
+                    return
+                source = os.path.normpath(source)
+            if in_one_file(source):
+                with connected(source):
+                    try:
+                        key_of(den_path(source))
+                    except den_file.WrongPassword:
+                        password = password_window(tk, ttk, win, scale, body_font, f"Password of {os.path.basename(source)}:")
+                        if password is None:
+                            return
+                        key_of(den_path(source), password)
         except BackupError as exc:
             messagebox.showerror(APP, str(exc))
             return
-        if not found:
-            source = filedialog.askdirectory(title="Which backup? Choose its PC-Backup-... folder")
-            if not source:
-                return
         to = filedialog.askdirectory(title="Restore into which folder?")
         if to and messagebox.askokcancel(
                 "Restore", f"Copy everything from the last backup into\n{os.path.normpath(to)}?\n\n"
                            "Files already there are left alone."):
-            launch(lambda hooks: RestoreFrom(source, os.path.normpath(to), hooks), restoring=True)
+            launch(lambda hooks: RestoreFrom(source, os.path.normpath(to), hooks, password), restoring=True)
 
     def set_schedule(when):
         try:
@@ -3461,7 +3893,7 @@ def gui(hidden=False):
                     if not busy[0]:
                         write(f"Started from the {COMPANY} dashboard.")
                         cfg = load_json(SETTINGS)
-                        launch(lambda hooks, cfg=cfg: Backup(**engine_args(cfg), **hooks), quiet=True)
+                        launch(lambda hooks, cfg=cfg: backup_job(cfg, **hooks), quiet=True)
                 elif kind == "keep":
                     keep.set(data[0])
                 elif kind == "stop":
@@ -3793,8 +4225,9 @@ def dashboard_window(tk, ttk, parent, scale, font, reporter, link_status):
         return item
 
     allowed = ("It can see this PC's name, backup settings and results. It can start or stop a backup, "
-               "change the daily time, and change how long old versions are kept (7 days or more).\n"
-               "It cannot see file names, open files, restore, or change what is backed up or where to.")
+               "change the daily time, and change how long old versions are kept (7 days or more). It can restore "
+               "files into a new folder on this PC, and sees names only of folders someone opens for that.\n"
+               "It cannot see what is in files, or change what is backed up, where to, or the password.")
     note = tk.Label(box, text="", bg=SPACE, fg=DIM, font=font, anchor="w", justify="left", wraplength=wrap,
                     height=2)
     note.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(8, 2))
@@ -3892,6 +4325,35 @@ def present(win, parent):
 
 # ---------------------------------------------------------------- command line
 
+def typed_password(question=None):
+    """For the command line. question: asked once; without one it is for a new password, asked twice."""
+    import getpass
+    given = os.environ.get("DEN_PASSWORD")
+    if given:
+        return given
+    if question:
+        return getpass.getpass(question)
+    print("Nobody can open the backup file without its password. Keep it somewhere safe, and not only on this PC.")
+    first = getpass.getpass("New password for the backup file: ")
+    if first != getpass.getpass("The same again: "):
+        raise BackupError("The two passwords are different.")
+    return first
+
+
+def lock_for(path, ask):
+    """Make sure this PC has the key of its backup file. ask(question or None) gives a password."""
+    saved, _ = load_lock()
+    if os.path.exists(path):
+        lock = den_file.read_lock(path)
+        if not saved or saved["id"] != lock["id"]:
+            save_lock(lock, den_file.unlock(lock, ask(f"{os.path.basename(path)} is already there. Its password: ")))
+    elif not saved:
+        password = ask(None)
+        if len(password) < 12:
+            raise BackupError("Use at least 12 characters for the password.")
+        save_lock(*den_file.new_lock(password))
+
+
 def engine_args(cfg):
     return {"dest": cfg.get("dest"), "sources": cfg.get("sources"),
             "keep_days": cfg.get("keep_days", 30), "excludes": cfg.get("exclude", []),
@@ -3907,6 +4369,7 @@ def main():
     p.add_argument("--exclude", action="append", help="name or path pattern to leave out (repeatable)")
     p.add_argument("--keep-days", type=int, help="days to keep old versions (default 30, 0 = forever)")
     p.add_argument("--verify", action="store_true", default=None, help="read every copy back and compare")
+    p.add_argument("--single", action="store_true", default=None, help="keep everything in one compressed, encrypted file")
     p.add_argument("--dry-run", action="store_true", help="only show what would be copied")
     p = sub.add_parser("restore", help="copy files back out of the last backup")
     p.add_argument("--dest", help="where the backup is (default: saved location)")
@@ -3962,8 +4425,13 @@ def main():
         if args.command == "restore":
             if not (args.dest or cfg.get("dest")):
                 raise BackupError("Say where the backup is with --dest.")
-            return Restore(args.dest or cfg["dest"], args.to, args.only, args.overwrite,
-                           args.when, cancel=cancel).run()
+            place, password = args.dest or place_of(cfg), None
+            if in_one_file(place):
+                try:
+                    key_of(den_path(place))
+                except den_file.WrongPassword:
+                    password = typed_password("Password of the backup file: ")
+            return Restore(place, args.to, args.only, args.overwrite, args.when, password=password, cancel=cancel).run()
         if args.dest:
             args.dest = os.path.abspath(args.dest)
             if args.dest != cfg.get("dest") and not args.source:
@@ -3971,11 +4439,13 @@ def main():
         if args.source:
             args.source = [os.path.abspath(s) for s in args.source]
         for key, value in (("dest", args.dest), ("sources", args.source), ("exclude", args.exclude),
-                           ("keep_days", args.keep_days), ("verify", args.verify)):
+                           ("keep_days", args.keep_days), ("verify", args.verify), ("single", args.single)):
             if value is not None:
                 cfg[key] = value
+        if cfg.get("single"):
+            lock_for(den_path(cfg.get("dest") or ""), typed_password)
         if args.dry_run:
-            return Backup(**engine_args(cfg), dry_run=True, cancel=cancel).run()
+            return backup_job(cfg, dry_run=True, cancel=cancel).run()
         job, started = None, time.monotonic()
 
         def stop(kind, _):
@@ -3991,7 +4461,7 @@ def main():
                 reporter.finish()
 
         try:
-            job = Backup(**engine_args(cfg), cancel=cancel)
+            job = backup_job(cfg, cancel=cancel)
             save_json(SETTINGS, {**cfg, "sources": job.sources + job.missing})
             code = job.run()
         except Cancelled:

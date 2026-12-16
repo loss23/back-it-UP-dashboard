@@ -25,6 +25,9 @@ GitHub, not in the dashboard, not on a client's PC. If it is lost, PCs need the 
 
 ## Good to know
 
+- The backup can be one compressed, encrypted file (`<computer>.den`). A power cut or lost connection cannot damage what
+  was saved: the next backup goes on from the last save, at most ten minutes back. How it works is at the top of `den_file.py`.
+  It needs a drive formatted as NTFS or exFAT, because FAT32 cannot hold files over 4 GB.
 - Once a week a random set of files is restored and checked. The names of bad ones are only in `logs` inside the backup.
 - To go back to an earlier version, use **Restore files** in the dashboard, or `restore --when` with the name of a log.
   Files that were added after that moment come along, because the backup cannot tell them apart.

@@ -193,6 +193,7 @@ async function drawDevice() {
     el("dl", {}, ...[["Client", d.client], ["Seen", h.online ? "Online now" : ago(d.last_seen, data.now)], ["Last good backup", d.last_good ? when(d.last_good) : "None yet"],
       ["Backs up", (info.sources ?? []).join(", ") || "Not set up on the PC yet"], ["To", info.dest || "Not set up on the PC yet"],
       ["Free space there", info.free != null ? size(info.free) + (info.size ? " of " + size(info.size) : "") : "Unknown"],
+      ...(info.service && info.size ? [["Kept as", info.single ? `One encrypted file${info.file ? ", " + size(info.file) : ""}. Restoring on another PC needs its password` : "A folder of plain files"]] : []),
       ["Restore test", !d.last_test ? info.size ? "Runs by itself after the next good backup" : "Needs SmartFox Den 1.4.0" : d.last_test.ok ? `Passed ${ago(d.last_test.finished, data.now)}. ${plural(d.last_test.files, "file")} restored, ${d.last_test.compared.toLocaleString()} compared with the originals` : `Failed ${ago(d.last_test.finished, data.now)}`], ["Left out", info.excludes ? plural(info.excludes, "pattern") : "Nothing extra"],
       ["Runs as", info.service ? "Windows service, also when nobody is signed in" : info.admin ? "Administrator, while someone is signed in" : "Standard user, so other users' files are skipped"], ["System", d.os + ", SmartFox Den " + d.version]]
       .flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])),
@@ -274,7 +275,7 @@ function paintFolder({ items, more, points }) {
   $("rs-when").replaceChildren(el("option", { value: "" }, "Newest backup"), ...points.slice(1).map((p) => el("option", { value: p }, "After the backup of " + pointText(p))));
   $("rs-when").value = when;
   $("rs-state").textContent = (items.length ? "" : "This folder is empty. ") + (more ? `Only the first ${items.length.toLocaleString()} are listed. Restore the whole folder to get the others. ` : "")
-    + (when ? "Times are the PC's own. Files added after that backup may be included too." : "");
+    + (when ? "Times are the PC's own." + (d.info.single ? "" : " Files added after that backup may be included too.") : "");
   $("rs-list").replaceChildren(...items.map(([name, bytes, changed]) => {
     const full = path ? path + "/" + name : name, folder = bytes === null, take = el("button", {});
     askFirst(take, "Restore", full);

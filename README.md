@@ -72,6 +72,18 @@ Files themselves never pass through the dashboard. While you look through a back
 you opened, and those lists are deleted within about an hour. The path of anything you restore stays in the list of sent commands.
 Viewers cannot do this. Needs SmartFox Den 1.4.0.
 
+## One encrypted file
+
+With **Keep the backup in one compressed file with a password** ticked in the Windows app, a PC's whole backup is one file,
+`<computer>.den`, instead of a folder. Each backup adds only what changed. Every kept date can be restored exactly.
+
+- The password is set on the PC and never sent here. The PC keeps the key, so backups and restores on that PC need no
+  password. On any other PC you need it. **Without the password nobody can open the file.**
+- To restore when a PC is gone: install SmartFox Den on any PC, press **Restore**, choose the `.den` file and type the password.
+- Changing an existing PC to one file starts a new, complete backup beside the old folder. Delete the folder after testing
+  a restore.
+- The file changes with every backup, so services that sync files to the cloud would upload it again and again. Leave it out.
+
 ## Restore tests and early warnings
 
 Each PC restores up to 200 random files once a week after a good backup, compares them with the originals where those

@@ -137,6 +137,19 @@ p.save_json(os.path.join(DATA, "settings.json"), {"dest": f"\\\\{host}\\dentest"
 subprocess.run(["net", "user", "den-nas", "Changed-Pass-1!"], check=True, capture_output=True); p.powershell("Get-SmbSession | Close-SmbSession -Force"); time.sleep(20); j = backup("failed"); print("   ", j["reason"]); assert "sign in" in j["reason"]
 p.save_json(os.path.join(DATA, "settings.json"), {"dest": T + "\\backup", "sources": [T + "\\docs"], "keep_days": 30})
 
+step("everything in one encrypted file, on the share")
+subprocess.run(["net", "user", "den-nas", "Nas-Pass-7712!"], check=True, capture_output=True); one = f"import sys; sys.path.insert(0, {os.path.dirname(p.__file__)!r}); import smartfox_den as p; "
+inside = lambda code: subprocess.run([sys.executable, "-c", one + code], env={**os.environ, "DEN_TEST_DATA": DATA}, check=True)
+p.save_json(os.path.join(DATA, "settings.json"), {"dest": f"\\\\{host}\\dentest", "sources": [T + "\\docs"], "keep_days": 30, "single": True}); j = backup("failed"); assert "password" in j["reason"], j
+inside(f"p.lock_for(p.den_path({T + chr(92) + 'nas'!r}), lambda q: 'correct horse battery')"); j = backup(); den = f"{T}\\nas\\{host}.den"; print("   ", j["copied"], os.path.getsize(den)); assert j["copied"] == 301 and os.path.getsize(den) < 5_000_000
+assert seen["info"]["single"] and seen["info"]["file"] == os.path.getsize(den); first = command("browse", path="")["data"]["points"][0]
+open(T + "\\docs\\report9.docx", "w").write("changed!!"); time.sleep(1.1); assert backup()["copied"] == 1; d = command("browse", path="C/DenTest/docs")["data"]; assert len(d["items"]) == 301 and d["points"][1] == first
+old = (seen["info"].get("restore") or {}).get("id"); assert command("restore", path="C/DenTest/docs", when=first)["ok"]; r = wait("the restore from the file", lambda: seen["info"]["restore"]["id"] != old and seen["info"]["restore"]); assert r["status"] == "ok" and r["files"] == 301 and open(r["to"] + "\\docs\\report9.docx").read() == "report 9", r
+old = seen["info"]["test"]["id"]; assert command("test")["ok"]; t = wait("the test of the file", lambda: seen["info"]["test"]["id"] != old and seen["info"]["test"]); assert t["ok"] and t["compared"] >= 199, t
+done = subprocess.run([sys.executable, p.__file__, "restore", "--dest", den, "--to", T + "\\elsewhere", "--only", "C/DenTest/docs/report9.docx"], env={**os.environ, "DEN_TEST_DATA": T + "\\other-pc", "DEN_PASSWORD": "correct horse battery"}, capture_output=True, text=True); assert done.returncode == 0 and open(T + "\\elsewhere\\C\\DenTest\\docs\\report9.docx").read() == "changed!!", done.stdout + done.stderr
+assert subprocess.run([sys.executable, p.__file__, "restore", "--dest", den, "--to", T + "\\no"], env={**os.environ, "DEN_TEST_DATA": T + "\\other-pc", "DEN_PASSWORD": "wrong horse battery"}, capture_output=True).returncode == 2
+print("    local, only for administrators"); p.save_json(os.path.join(DATA, "settings.json"), {"dest": T + "\\backup", "sources": [T + "\\docs"], "keep_days": 30, "single": True}); assert backup()["copied"] == 301; acl = subprocess.run(["icacls", f"{T}\\backup\\{host}.den"], capture_output=True, text=True).stdout; print(acl); assert "Users" not in acl and "SYSTEM" in acl
+
 step("a drive letter that belongs to a person's sign-in")
 import winreg
 with winreg.CreateKey(winreg.HKEY_CURRENT_USER, "Network\\Q") as k: winreg.SetValueEx(k, "RemotePath", 0, winreg.REG_SZ, f"\\\\{host}\\dentest")
