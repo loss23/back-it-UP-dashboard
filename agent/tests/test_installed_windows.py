@@ -3,7 +3,7 @@
 Expects the test builds made by .github/workflows/windows-app.yml in %DEN_BUILDS%: 1.3.0, 1.4.0 and a
 broken 1.5.0, signed with a throwaway key, plus 1.4.1 signed with a wrong one.
 """
-import ctypes, http.server, json, os, re, shutil, subprocess, sys, threading, time, uuid
+import ctypes, http.server, json, os, shutil, subprocess, sys, threading, time, uuid
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import smartfox_den as p
 import traceback
@@ -110,7 +110,7 @@ subprocess.run(["icacls", T + "\\nas", "/grant", "den-nas:(OI)(CI)F"], check=Tru
 host = os.environ["COMPUTERNAME"]; code = f"import sys; sys.path.insert(0, {os.path.dirname(p.__file__)!r}); import smartfox_den as p; p.save_share({host + chr(92) + 'den-nas'!r}, 'Nas-Pass-7712!')"
 subprocess.run([sys.executable, "-c", code], env={**os.environ, "DEN_TEST_DATA": DATA}, check=True)
 p.save_json(os.path.join(DATA, "settings.json"), {"dest": f"\\\\{host}\\dentest", "sources": [T + "\\docs"], "keep_days": 30}); j = backup(); assert j["copied"] == 301 and os.path.isdir(f"{T}\\nas\\PC-Backup-{host}\\latest")
-subprocess.run(["net", "user", "den-nas", "Changed-Pass-1!"], check=True, capture_output=True); j = backup("failed"); print("   ", j["reason"]); assert "sign in" in j["reason"]
+subprocess.run(["net", "user", "den-nas", "Changed-Pass-1!"], check=True, capture_output=True); p.powershell("Get-SmbSession | Close-SmbSession -Force"); time.sleep(20); j = backup("failed"); print("   ", j["reason"]); assert "sign in" in j["reason"]
 p.save_json(os.path.join(DATA, "settings.json"), {"dest": T + "\\backup", "sources": [T + "\\docs"], "keep_days": 30})
 
 step("update with a wrong signature"); assert command("update", version="1.4.1")["ok"]; e = wait("a refusal", lambda: "not signed" in seen["info"]["update_error"]); assert seen["version"] == "1.3.0"
