@@ -33,9 +33,13 @@ Administrators add people under **Accounts**. Each gets a one-time link to choos
 someone needs a reset link. An administrator can also reset their own password there with the setup key. Lost the key
 too? Run `npx wrangler secret put SETUP_KEY` again, or replace it in Cloudflare.
 
+**Two-step sign-in:** each person turns it on under their name, with any authenticator app. Administrators can require
+it for everyone under **Alerts**, and can turn it off for someone who lost their phone. With it on, a person can stay
+signed in on a device for 30 days. Resetting an administrator's password with the setup key also turns it off for them.
+
 A viewer or technician can be limited to one client. They then see only that client's PCs and cannot add PCs.
 
-Strongly recommended: put Cloudflare Access in front of the site so signing in also needs a second step.
+For more protection, put Cloudflare Access in front of the site too.
 Protect the whole site, but add a Bypass rule for `/api/enroll` and `/api/sync`, because the PCs use those.
 
 ## Add PCs
@@ -51,6 +55,11 @@ Add to Home Screen). It opens full screen like any app. Nothing about your PCs i
 For notifications, open it and press **Turn on**, or go to **Me**. Each person turns them on for their own phone, and
 hears only about the clients their account can see. On iPhone, add it to the home screen first. The keys for sending
 are made automatically, so there is nothing to set up.
+
+## Monthly reports
+
+Press **Monthly report** beside a client's name, choose the month, and print it or save it as a PDF. People whose account
+is limited to one client can open that client's report themselves.
 
 ## What the dashboard can do to a PC
 

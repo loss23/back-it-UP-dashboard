@@ -2,17 +2,18 @@
 // There is deliberately no command to read files, restore, change what or where a PC backs up,
 // or run anything else. An update can only be one that SmartFox signed. So a stolen dashboard account cannot be used to take over a computer.
 
+import { newSecret, stepOf } from "./totp.js";
 import { fromUrl64, isPushService, sendPush, senderKeys } from "./push.js";
 
 const MIN = 60, HOUR = 3600, DAY = 86400;
-const SESSION_SECONDS = 12 * HOUR;
+const SESSION_SECONDS = 12 * HOUR, LONG_SESSION = 30 * DAY; // the long one only after a second step
 const KINDS = ["run", "stop", "schedule", "keep_days", "update", "clear_alarm"];
 const RELEASES = "https://github.com/loss23/back-it-UP-dashboard/releases/latest";
 const VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/;
-const DEFAULTS = { overdue_hours: "48", webhook: "", alert_failed: "1", alert_overdue: "1", latest_version: "" };
+const DEFAULTS = { overdue_hours: "48", webhook: "", alert_failed: "1", alert_overdue: "1", latest_version: "", require_totp: "0" };
 
 class HttpError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
+  constructor(status, message, extra = {}) { super(message); this.status = status; this.extra = extra; }
 }
 const now = () => Math.floor(Date.now() / 1000);
 const text = (value, max) => String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max);
@@ -254,13 +255,13 @@ function emailAddress(value) {
   return email;
 }
 
-async function startSession(request, env, userId) {
+async function startSession(request, env, userId, seconds = SESSION_SECONDS) {
   const token = secretToken();
   await env.DB.batch([
-    env.DB.prepare("INSERT INTO sessions (token_hash, user_id, expires) VALUES (?, ?, ?)").bind(await sha256(token), userId, now() + SESSION_SECONDS),
+    env.DB.prepare("INSERT INTO sessions (token_hash, user_id, expires) VALUES (?, ?, ?)").bind(await sha256(token), userId, now() + seconds),
     env.DB.prepare("UPDATE users SET last_login = ?, reset_asked = NULL WHERE id = ?").bind(now(), userId),
   ]);
-  return json({ ok: true }, 200, { "Set-Cookie": cookie(request, token, SESSION_SECONDS) });
+  return json({ ok: true }, 200, { "Set-Cookie": cookie(request, token, seconds) });
 }
 
 const needsSetup = async (env) => !(await env.DB.prepare("SELECT 1 FROM users LIMIT 1").first());
@@ -289,14 +290,90 @@ async function login(request, env) {
   const email = text(body.email, 200).toLowerCase();
   const buckets = [["login:" + caller(request), 20], ["login:" + await sha256(email), 8]];
   for (const [who, allowed] of buckets) await checkGuesses(env, who, allowed);
-  const user = await env.DB.prepare("SELECT id, password, disabled FROM users WHERE email = ?").bind(email).first();
+  const user = await env.DB.prepare("SELECT id, password, disabled, totp, totp_last, recovery FROM users WHERE email = ?").bind(email).first();
   // The same work and the same answer whether or not the account exists.
   if (!(await passwordMatches(String(body.password ?? "").slice(0, 200), user?.password)) || user.disabled) {
     for (const [who] of buckets) await noteGuess(env, who);
     throw new HttpError(403, "Wrong email or password.");
   }
-  return startSession(request, env, user.id);
+  if (!user.totp) return startSession(request, env, user.id);
+  const code = String(body.code ?? "");
+  if (!code) return json({ need_code: true }); // the password was right; nothing is opened yet
+  if (!(await secondStep(env, user, code))) {
+    for (const [who] of buckets) await noteGuess(env, who);
+    throw new HttpError(403, "That code is wrong or was already used. Wait for the next one.");
+  }
+  return startSession(request, env, user.id, body.stay === true ? LONG_SESSION : SESSION_SECONDS);
 }
+
+// ---------------------------------------------------------------- two-step sign-in
+
+const tidyRecovery = (code) => code.toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+/** Accepts each authenticator code and each recovery code once only, also when two arrive together. */
+async function secondStep(env, user, given) {
+  const code = given.replace(/\s/g, "").slice(0, 40);
+  if (/^\d{6}$/.test(code)) {
+    const step = await stepOf(user.totp, code, now());
+    if (!step) return false;
+    return (await env.DB.prepare("UPDATE users SET totp_last = ?1 WHERE id = ?2 AND totp_last < ?1").bind(step, user.id).run()).meta.changes === 1;
+  }
+  const hash = await sha256(user.id + tidyRecovery(code)), left = JSON.parse(user.recovery);
+  if (!left.includes(hash)) return false;
+  return (await env.DB.prepare("UPDATE users SET recovery = ? WHERE id = ? AND recovery = ?")
+    .bind(JSON.stringify(left.filter((h) => h !== hash)), user.id, user.recovery).run()).meta.changes === 1;
+}
+
+async function askPassword(env, user, password) {
+  const who = "password:" + user.id;
+  await checkGuesses(env, who, 8);
+  const row = await env.DB.prepare("SELECT id, password, totp, totp_new, totp_last, recovery FROM users WHERE id = ?").bind(user.id).first();
+  if (!(await passwordMatches(String(password ?? "").slice(0, 200), row.password))) {
+    await noteGuess(env, who);
+    throw new HttpError(403, "That password is wrong.");
+  }
+  return row;
+}
+
+async function totpRoute(request, env, user, action) {
+  if (request.method !== "POST") throw new HttpError(405, "Not allowed.");
+  const body = await readJson(request, 4096), who = "password:" + user.id;
+  if (action === "start") {
+    await askPassword(env, user, body.password);
+    const secret = newSecret();
+    await env.DB.prepare("UPDATE users SET totp_new = ? WHERE id = ?").bind(secret, user.id).run();
+    return json({ secret, link: `otpauth://totp/${encodeURIComponent("SmartFox Den:" + user.email)}?secret=${secret}&issuer=${encodeURIComponent("SmartFox Den")}` });
+  }
+  if (action === "confirm") {
+    await checkGuesses(env, who, 8);
+    const { totp_new: secret } = await env.DB.prepare("SELECT totp_new FROM users WHERE id = ?").bind(user.id).first();
+    const step = secret && await stepOf(secret, String(body.code ?? "").replace(/\s/g, ""), now());
+    if (!step) {
+      await noteGuess(env, who);
+      throw new HttpError(403, "That code is not right. Check that your phone's clock is set automatically, and try the newest code.");
+    }
+    const letters = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const codes = Array.from({ length: 8 }, () => [...crypto.getRandomValues(new Uint8Array(12))].map((b) => letters[b & 31]).join(""));
+    const hashes = await Promise.all(codes.map((c) => sha256(user.id + c)));
+    await env.DB.batch([
+      env.DB.prepare("UPDATE users SET totp = totp_new, totp_new = '', totp_last = ?, recovery = ? WHERE id = ? AND totp_new = ?").bind(step, JSON.stringify(hashes), user.id, secret),
+      env.DB.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?").bind(user.id, await sha256(sessionToken(request))),
+    ]);
+    return json({ codes: codes.map((c) => c.match(/.{4}/g).join("-")) });
+  }
+  if (action === "off") {
+    if ((await getSettings(env)).require_totp === "1") throw new HttpError(403, "Everyone has to use two-step sign-in, so it cannot be turned off.");
+    const row = await askPassword(env, user, body.password);
+    if (row.totp && !(await secondStep(env, row, String(body.code ?? "")))) {
+      await noteGuess(env, who);
+      throw new HttpError(403, "That code is wrong or was already used. Wait for the next one.");
+    }
+    await env.DB.prepare(TOTP_OFF).bind(user.id).run();
+    return json({ ok: true });
+  }
+  throw new HttpError(404, "Not found.");
+}
+const TOTP_OFF = "UPDATE users SET totp = '', totp_new = '', recovery = '[]' WHERE id = ?";
 
 /** Someone opening their invite or reset link chooses a password. Each link works once. */
 async function acceptInvite(request, env) {
@@ -310,6 +387,8 @@ async function acceptInvite(request, env) {
     throw new HttpError(403, "This link has expired or was already used. Ask an administrator for a new one.");
   }
   await setPassword(env, row.user_id, password);
+  // A reset link replaces the password only. The second step is still asked for.
+  if ((await env.DB.prepare("SELECT totp FROM users WHERE id = ?").bind(row.user_id).first()).totp) return json({ sign_in: true });
   return startSession(request, env, row.user_id);
 }
 
@@ -328,6 +407,7 @@ async function recover(request, env) {
   const user = await env.DB.prepare("SELECT id, name FROM users WHERE email = ? AND role = 'admin' AND disabled = 0").bind(emailAddress(body.email)).first();
   if (!user) throw new HttpError(404, "No working administrator account uses that email.");
   await setPassword(env, user.id, password);
+  await env.DB.prepare(TOTP_OFF).bind(user.id).run(); // the setup key is also the way back in after losing a phone
   console.warn(JSON.stringify({ message: "administrator password reset with the setup key", user: user.id }));
   return startSession(request, env, user.id);
 }
@@ -361,7 +441,7 @@ async function setPassword(env, userId, password, keepSession = "") {
 
 async function requirePerson(request, env) {
   const token = sessionToken(request);
-  const user = token && await env.DB.prepare(`SELECT u.id, u.email, u.name, u.role, u.client FROM sessions s JOIN users u ON u.id = s.user_id
+  const user = token && await env.DB.prepare(`SELECT u.id, u.email, u.name, u.role, u.client, u.totp != '' AS two_step FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ? AND s.expires > ? AND u.disabled = 0`).bind(await sha256(token), now()).first();
   if (!user) throw new HttpError(401, "Sign in first.");
   return user;
@@ -410,7 +490,7 @@ async function makeLink(env, userId) {
 
 async function usersRoute(request, env, me, id, action) {
   if (request.method === "GET" && !id) {
-    const { results } = await env.DB.prepare(`SELECT id, email, name, role, client, disabled, last_login, reset_asked, password != '' AS ready
+    const { results } = await env.DB.prepare(`SELECT id, email, name, role, client, disabled, last_login, reset_asked, totp != '' AS two_step, password != '' AS ready
         FROM users ORDER BY name COLLATE NOCASE`).all();
     return json({ now: now(), users: results });
   }
@@ -429,6 +509,10 @@ async function usersRoute(request, env, me, id, action) {
   }
   // Nobody can lock themselves out, so there is always at least one working administrator.
   if (id === me.id) throw new HttpError(400, "You cannot change your own role or remove yourself. Ask another administrator.");
+  if (request.method === "POST" && action === "totp-off") { // someone lost their phone
+    await env.DB.batch([env.DB.prepare(TOTP_OFF).bind(id), env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(id)]);
+    return json({ ok: true });
+  }
   if (request.method === "PATCH" && !action) {
     const body = await readJson(request), { role, client, name } = accountFields(body), off = body.disabled ? 1 : 0;
     await env.DB.batch([
@@ -461,7 +545,7 @@ async function overview(env, user) {
     may.administer(user) ? env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE reset_asked IS NOT NULL AND disabled = 0").first() : { n: 0 },
   ]);
   return json({
-    me: { name: user.name, email: user.email, role: user.role, client: user.client, control: may.control(user), organise: may.organise(user), administer: may.administer(user) },
+    me: { two_step: Boolean(user.two_step), must_two_step: settings.require_totp === "1", name: user.name, email: user.email, role: user.role, client: user.client, control: may.control(user), organise: may.organise(user), administer: may.administer(user) },
     asking: asking.n, latest: settings.latest_version,
     now: t, overdue_hours: Number(settings.overdue_hours), recent: recent.results,
     devices: devices.results.map((d) => ({ ...d, info: JSON.parse(d.info), last_job: d.last_job && JSON.parse(d.last_job) })),
@@ -542,16 +626,20 @@ async function codesRoute(request, env, id) {
   throw new HttpError(405, "Not allowed.");
 }
 
-async function settingsRoute(request, env) {
+async function settingsRoute(request, env, user) {
   if (request.method === "GET") {
     const s = await getSettings(env);
     return json({ overdue_hours: Number(s.overdue_hours), alert_failed: s.alert_failed === "1", alert_overdue: s.alert_overdue === "1",
-      webhook_host: s.webhook ? new URL(s.webhook).hostname : "" }); // never send the link itself back
+      require_totp: s.require_totp === "1", webhook_host: s.webhook ? new URL(s.webhook).hostname : "" }); // never send the link itself back
   }
   if (request.method !== "PUT") throw new HttpError(405, "Not allowed.");
   const body = await readJson(request), hours = Number(body.overdue_hours);
   if (!Number.isInteger(hours) || hours < 6 || hours > 24 * 60) throw new HttpError(400, "Choose between 6 hours and 60 days.");
   const values = { overdue_hours: String(hours), alert_failed: body.alert_failed ? "1" : "0", alert_overdue: body.alert_overdue ? "1" : "0" };
+  if (typeof body.require_totp === "boolean") {
+    if (body.require_totp && !user.two_step) throw new HttpError(400, "Turn on two-step sign-in for yourself first, under your name.");
+    values.require_totp = body.require_totp ? "1" : "0";
+  }
   if (typeof body.webhook === "string") {
     const link = body.webhook.trim();
     if (link && !(URL.canParse(link) && new URL(link).protocol === "https:")) throw new HttpError(400, "The chat link should start with https://");
@@ -565,6 +653,24 @@ async function settingsRoute(request, env) {
   await env.DB.batch(Object.entries(values).map(([k, v]) =>
     env.DB.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").bind(k, v)));
   return json({ ok: true });
+}
+
+// ---------------------------------------------------------------- monthly reports
+
+/** One client's month. The browser says when the month begins and ends, so days match the reader's clock. */
+async function report(url, env, user) {
+  const client = text(url.searchParams.get("client"), 80), from = count(url.searchParams.get("from")), to = count(url.searchParams.get("to"));
+  if (!client || user.client && user.client !== client) throw new HttpError(404, "There is no such client.");
+  if (to <= from || to - from > 32 * DAY) throw new HttpError(400, "Choose one month.");
+  const [devices, jobs] = await env.DB.batch([
+    env.DB.prepare(`SELECT d.id, d.name, d.os, d.created, json_extract(d.info, '$.dest') AS dest, json_extract(d.info, '$.keep_days') AS keep_days,
+        (SELECT MAX(finished) FROM jobs WHERE device_id = d.id AND status != 'failed' AND finished < ?2) AS last_good
+      FROM devices d WHERE d.client = ?1 AND d.created < ?2 ORDER BY d.name COLLATE NOCASE`).bind(client, to),
+    env.DB.prepare(`SELECT j.device_id AS d, j.finished AS f, j.status AS s, j.copied AS n, j.bytes AS b, j.alarm != '' AS a FROM jobs j JOIN devices d ON d.id = j.device_id
+      WHERE d.client = ?1 AND j.finished >= ?2 AND j.finished < ?3 ORDER BY j.finished LIMIT 50000`).bind(client, from, to),
+  ]);
+  if (!devices.results.length) throw new HttpError(404, "This client had no computers connected that month.");
+  return json({ now: now(), client, devices: devices.results, jobs: jobs.results });
 }
 
 // ---------------------------------------------------------------- every 15 minutes
@@ -634,16 +740,19 @@ async function route(request, env, ctx) {
   if (is("POST", "/api/login")) return login(request, env);
   if (is("POST", "/api/invite")) return acceptInvite(request, env);
   const user = await requirePerson(request, env);
+  if (area === "totp") return totpRoute(request, env, user, id);
   if (is("POST", "/api/logout")) {
     await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(await sha256(sessionToken(request))).run();
     return json({ ok: true }, 200, { "Set-Cookie": cookie(request, "", 0) });
   }
+  if (!user.two_step && (await getSettings(env)).require_totp === "1") throw new HttpError(403, "Set up two-step sign-in to carry on.", { need_two_step: true, name: user.name });
+  if (is("GET", "/api/report")) return report(url, env, user);
   if (is("GET", "/api/overview")) return overview(env, user);
   if (area === "devices" && id) return deviceRoute(request, env, user, id, action);
   if (area === "push") return pushRoute(request, env, user, id);
   if (is("POST", "/api/password")) return changePassword(request, env, user);
   if (area === "codes") { need(user, "organise"); return codesRoute(request, env, id); }
-  if (url.pathname === "/api/settings") { need(user, "administer"); return settingsRoute(request, env); }
+  if (url.pathname === "/api/settings") { need(user, "administer"); return settingsRoute(request, env, user); }
   if (area === "users") { need(user, "administer"); return usersRoute(request, env, user, id, action); }
   throw new HttpError(404, "Not found.");
 }
@@ -653,7 +762,7 @@ export default {
     try {
       return await route(request, env, ctx);
     } catch (error) {
-      if (error instanceof HttpError) return json({ error: error.message }, error.status);
+      if (error instanceof HttpError) return json({ error: error.message, ...error.extra }, error.status);
       console.error(JSON.stringify({ message: "request failed", path: new URL(request.url).pathname, error: String(error?.stack ?? error) }));
       return json({ error: "Something went wrong on the server." }, 500);
     }

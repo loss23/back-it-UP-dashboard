@@ -37,6 +37,7 @@ async function api(path, method = "GET", body) {
   } catch { throw new Error("Cannot reach the dashboard server. Check your connection."); }
   const answer = await response.json().catch(() => ({}));
   if (response.status === 401) await showLogin();
+  if (answer.need_two_step) twoStep("start", true);
   if (!response.ok) throw new Error(answer.error || "Something went wrong.");
   return answer;
 }
@@ -128,7 +129,7 @@ function draw() {
   const shown = all.filter((d) => matches(d, filter) && (d.name + " " + d.client).toLowerCase().includes(find));
   const byClient = Map.groupBy ? Map.groupBy(shown, (d) => d.client) : shown.reduce((m, d) => m.set(d.client, [...(m.get(d.client) ?? []), d]), new Map());
   const worst = (list) => Math.min(...list.map((d) => order.indexOf(d.health.key)), 3); // clients with problems first
-  const fleet = [...byClient].sort((a, b) => worst(a[1]) - worst(b[1]) || a[0].localeCompare(b[0])).map(([client, list]) => el("section", {}, el("h2", { class: "client" }, client),
+  const fleet = [...byClient].sort((a, b) => worst(a[1]) - worst(b[1]) || a[0].localeCompare(b[0])).map(([client, list]) => el("section", {}, el("h2", { class: "client" }, client, el("a", { href: "/report.html#" + encodeURIComponent(client), target: "_blank", rel: "noopener" }, "Monthly report")),
     ...list.sort((a, b) => order.indexOf(a.health.key) - order.indexOf(b.health.key) || a.name.localeCompare(b.name)).map(row)));
   if (!all.length) fleet.push(el("p", { class: "empty" }, data.me.organise ? "Press Add computers to make a code, then enter it in SmartFox Den on each PC. They show up here within a minute." : "Computers show up here once an administrator connects them."));
   else if (!shown.length) fleet.push(el("p", { class: "empty" }, "No computer matches that search."));
@@ -149,6 +150,7 @@ async function refresh() {
     if (openId && !$("device").contains(document.activeElement?.closest("input"))) await drawDevice();
     $("offline").hidden = true;
   } catch (error) {
+    if (forced) return; // setting up two-step sign-in comes first
     if ($("app").hidden && $("login").hidden) { $("offline").hidden = false; return; }
     if (!$("app").hidden) $("stale").textContent = error.message + " What you see may be out of date."; }
   if (!$("app").hidden) timer = setTimeout(refresh, document.hidden ? 60000 : 10000);
@@ -244,14 +246,14 @@ $("copy-code").onclick = async () => {
 $("open-settings").onclick = async () => {
   try {
     const s = await api("settings");
-    $("webhook").value = ""; $("overdue").value = s.overdue_hours; $("alert-failed").checked = s.alert_failed; $("alert-overdue").checked = s.alert_overdue;
+    $("webhook").value = ""; $("overdue").value = s.overdue_hours; $("alert-failed").checked = s.alert_failed; $("alert-overdue").checked = s.alert_overdue; $("require-totp").checked = s.require_totp;
     $("webhook-now").textContent = s.webhook_host ? `Now sending to ${s.webhook_host}. Leave empty to keep it.` : "No chat link yet.";
     $("settings").querySelector(".error").textContent = ""; $("settings").showModal();
   } catch (error) { $("stale").textContent = error.message; }
 };
 $("settings-form").onsubmit = async (e) => {
   e.preventDefault();
-  const body = { overdue_hours: Number($("overdue").value), alert_failed: $("alert-failed").checked, alert_overdue: $("alert-overdue").checked, test: e.submitter?.value === "test" };
+  const body = { overdue_hours: Number($("overdue").value), alert_failed: $("alert-failed").checked, alert_overdue: $("alert-overdue").checked, require_totp: $("require-totp").checked, test: e.submitter?.value === "test" };
   if ($("webhook").value.trim()) body.webhook = $("webhook").value;
   try { await api("settings", "PUT", body); $("settings").close(); refresh(); } catch (error) { fail("settings")(error); }
 };
@@ -263,7 +265,10 @@ const roles = { admin: "Administrator", tech: "Technician", viewer: "Viewer" };
 const reach = (u) => roles[u.role] + (u.client ? `, only ${u.client}` : ", every client");
 $("open-me").onclick = () => {
   $("me-name").textContent = data.me.name; $("me-role").textContent = `${data.me.email}. ${reach(data.me)}.`;
-  $("password-form").reset(); $("me").querySelector(".error").textContent = ""; $("push-said").textContent = ""; $("me").showModal(); paintPush();
+  $("password-form").reset(); $("me").querySelector(".error").textContent = ""; $("push-said").textContent = "";
+  $("two-step-text").textContent = data.me.two_step ? "On. Signing in needs a code from your phone." : "Off. Turn it on so a stolen password is not enough to get in.";
+  $("open-two-step").textContent = data.me.two_step ? "Turn off" : "Set up two-step sign-in"; $("open-two-step").className = data.me.two_step ? "" : "go"; $("open-two-step").hidden = data.me.two_step && data.me.must_two_step;
+  $("me").showModal(); paintPush();
 };
 $("password-form").onsubmit = async (e) => {
   e.preventDefault();
@@ -275,7 +280,7 @@ function editUser(u) {
   editing = u;
   $("user-form").reset(); $("users").querySelector(".error").textContent = "";
   $("user-title").textContent = u ? "Change " + u.name : "Add an account"; $("user-save").textContent = u ? "Save" : "Make invite link";
-  $("user-email").disabled = Boolean(u); $("user-cancel").hidden = $("user-off-row").hidden = !u;
+  $("user-email").disabled = Boolean(u); $("user-cancel").hidden = $("user-off-row").hidden = !u; $("user-totp").hidden = !u?.two_step;
   if (u) { $("user-name").value = u.name; $("user-email").value = u.email; $("user-role").value = u.role; $("user-client").value = u.client; $("user-off").checked = Boolean(u.disabled); $("user-name").focus(); }
 }
 function showLink({ token, name }) { $("link-name").textContent = name; $("link-value").value = `${location.origin}/#invite=${token}`; $("user-link").hidden = false; $("link-value").focus(); drawUsers().catch(fail("users")); }
@@ -289,13 +294,16 @@ async function drawUsers() {
     const mine = u.email === data.me.email;
     return el("div", {}, el("span", {}, u.name, u.disabled ? el("span", { class: "overdue" }, " (off)") : "",
       u.reset_asked && !u.disabled ? el("small", { class: "sub overdue" }, `Forgot their password, asked ${ago(u.reset_asked, now)}. Check it was really them, then send a reset link.`) : "",
-      el("small", { class: "sub" }, `${u.email}. ${reach(u)}. ${u.ready ? u.last_login ? "Signed in " + ago(u.last_login, now) : "" : "Has not used the invite yet"}`)),
+      el("small", { class: "sub" }, `${u.email}. ${reach(u)}. ${u.two_step ? "Two-step on. " : u.ready ? "Two-step off. " : ""}${u.ready ? u.last_login ? "Signed in " + ago(u.last_login, now) : "" : "Has not used the invite yet"}`)),
       el("span", {}, mine ? "You" : el("span", { class: "row" },
         u.disabled ? null : el("button", { onclick: async () => { try { showLink(await api(`users/${u.id}/link`, "POST")); } catch (error) { fail("users")(error); } } }, u.ready ? "Reset password" : "New link"),
         el("button", { onclick: () => editUser(u) }, "Change"), remove)));
   })));
 }
 $("open-users").onclick = () => { $("user-link").hidden = true; editUser(null); $("users").showModal(); drawUsers().catch(fail("users")); };
+$("user-totp").onclick = async () => {
+  try { await api(`users/${editing.id}/totp-off`, "POST", {}); editUser(null); await drawUsers(); } catch (error) { fail("users")(error); }
+};
 $("user-cancel").onclick = () => editUser(null);
 $("user-form").onsubmit = async (e) => {
   e.preventDefault();
@@ -311,9 +319,58 @@ $("copy-link").onclick = async () => {
   try { await navigator.clipboard.writeText($("link-value").value); $("copy-link").textContent = "Copied"; setTimeout(() => { $("copy-link").textContent = "Copy link"; }, 1500); } catch { /* it is selected, ready to copy by hand */ }
 };
 
+// ---------------------------------------------------------------- two-step sign-in
+
+let step = "", forced = false, recoveryCodes = [];
+function twoStep(next, must = forced) {
+  step = next; forced = must;
+  const words = { start: ["Set up two-step sign-in", "Continue"], scan: ["Connect your phone", "Turn on"], codes: ["Save your recovery codes", "I saved them"], off: ["Turn off two-step sign-in", "Turn off"] }[next];
+  $("ts-title").textContent = words[0]; $("ts-go").textContent = words[1];
+  $("ts-why").textContent = next === "start" ? (must ? "An administrator asks everyone to use it. " : "") + "After your password, you type a code from an app on your phone." : "";
+  for (const item of document.querySelectorAll("[data-step]")) { item.hidden = !item.dataset.step.split(" ").includes(next); const input = item.matches("label") && item.querySelector("input"); if (input) { input.required = !item.hidden; input.value = ""; } }
+  $("ts-close").hidden = next === "codes"; $("ts-close").textContent = forced ? "Sign out" : "Cancel";
+  $("two-step").querySelector(".error").textContent = "";
+  if (!$("two-step").open) {
+    if (forced) { clearTimeout(timer); for (const d of document.querySelectorAll("dialog[open]")) d.close(); $("app").hidden = $("login").hidden = $("offline").hidden = true; }
+    $("two-step").showModal();
+  }
+  $("two-step").querySelector("label:not([hidden]) input")?.focus();
+}
+/** Dark squares on white with a margin, because that is what phones can read. */
+function drawQr(text) {
+  const grid = qrGrid(text), make = (tag, props) => { const node = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const [k, v] of Object.entries(props)) node.setAttribute(k, v); return node; };
+  const size = grid.length + 8, svg = make("svg", { viewBox: `0 0 ${size} ${size}`, role: "img", "aria-label": "QR code for your authenticator app", "shape-rendering": "crispEdges" });
+  svg.append(make("rect", { width: size, height: size, fill: "#fff" }), make("path", { fill: "#000", d: grid.flatMap((row, y) => row.map((on, x) => on ? `M${x + 4} ${y + 4}h1v1h-1z` : "")).join("") }));
+  $("ts-qr").replaceChildren(svg);
+}
+$("open-two-step").onclick = () => { const on = data.me.two_step; $("me").close(); twoStep(on ? "off" : "start", false); };
+$("ts-form").onsubmit = async (e) => {
+  e.preventDefault();
+  $("ts-go").disabled = true;
+  try {
+    if (step === "start") {
+      const { secret, link } = await api("totp/start", "POST", { password: $("ts-password").value });
+      twoStep("scan"); drawQr(link); $("ts-link").href = link; $("ts-key").textContent = secret.match(/.{4}/g).join(" ");
+    } else if (step === "scan") {
+      recoveryCodes = (await api("totp/confirm", "POST", { code: $("ts-code").value })).codes;
+      twoStep("codes"); $("ts-qr").replaceChildren(); $("ts-key").textContent = ""; $("ts-codes").replaceChildren(...recoveryCodes.map((c) => el("li", {}, c)));
+    } else {
+      if (step === "off") await api("totp/off", "POST", { password: $("ts-password").value, code: $("ts-code").value });
+      recoveryCodes = []; $("ts-codes").replaceChildren(); forced = false; $("two-step").close(); refresh();
+    }
+  } catch (error) { $("two-step").querySelector(".error").textContent = error.message; }
+  $("ts-go").disabled = false;
+};
+$("ts-copy").onclick = async () => {
+  try { await navigator.clipboard.writeText("SmartFox Den recovery codes\n" + recoveryCodes.join("\n")); $("ts-copy").textContent = "Copied"; setTimeout(() => { $("ts-copy").textContent = "Copy codes"; }, 1500); }
+  catch { $("two-step").querySelector(".error").textContent = "Copying was blocked. Select the codes instead."; }
+};
+$("ts-close").onclick = async () => { const out = forced; forced = false; $("two-step").close(); if (out) { await api("logout", "POST").catch(() => {}); showLogin(); } };
+$("two-step").addEventListener("cancel", (e) => { if (forced || step === "codes") e.preventDefault(); });
+
 // The invite is after the # so it never reaches a server log, and it leaves the address bar at once.
 let wantedPc = /^#pc=([\w-]+)$/.exec(location.hash)?.[1] ?? null, pushChecked = false;
-let invite = /^#invite=([\w-]+)$/.exec(location.hash)?.[1], mode = "login";
+let invite = /^#invite=([\w-]+)$/.exec(location.hash)?.[1], mode = "login", waiting = null;
 if (location.hash) history.replaceState(null, "", location.pathname);
 async function showLogin() {
   clearTimeout(timer);
@@ -331,9 +388,11 @@ function showForm(next) {
   const words = { login: ["SmartFox Solutions backup dashboard", "Password", "Sign in"], invite: ["Choose a password to finish your account.", "New password (12 characters or more)", "Save and sign in"],
     setup: ["Make the first administrator. The setup key is the SETUP_KEY you set when putting this site online.", "Password (12 characters or more)", "Create account"],
     forgot: ["Enter your email. An administrator will check it was you and send you a link to choose a new password.", "", "Ask for a link"],
-    recover: ["Only for administrators. The setup key is the SETUP_KEY secret in Cloudflare. If you lost it, replace it there first.", "New password (12 characters or more)", "Save and sign in"] }[mode];
+    recover: ["Only for administrators. The setup key is the SETUP_KEY secret in Cloudflare. If you lost it, replace it there first.", "New password (12 characters or more)", "Save and sign in"],
+    code: ["One more step.", "", "Sign in"] }[mode];
   [$("login-text").textContent, $("password-label").textContent, $("login-go").textContent] = words;
-  for (const item of document.querySelectorAll("[data-for]")) { item.hidden = !item.dataset.for.split(" ").includes(mode); const input = item.querySelector("input"); if (input) input.required = !item.hidden; }
+  for (const item of document.querySelectorAll("[data-for]")) { item.hidden = !item.dataset.for.split(" ").includes(mode); const input = item.querySelector("input"); if (input) input.required = !item.hidden && !("optional" in input.dataset); }
+  $("code").value = ""; $("stay").checked = false; if (next !== "code") waiting = null;
   $("password").autocomplete = mode === "login" ? "current-password" : "new-password";
   $("login").querySelector(".error").textContent = "";
 }
@@ -349,10 +408,19 @@ $("login-form").onsubmit = async (e) => {
       return;
     }
     if (mode === "recover") await api("recover", "POST", { key: $("setup-key").value, email: $("email").value, password });
-    else if (mode === "invite") await api("invite", "POST", { token: invite, password });
+    else if (mode === "code") await api("login", "POST", { ...waiting, code: $("code").value, stay: $("stay").checked });
+    else if (mode === "invite") {
+      if ((await api("invite", "POST", { token: invite, password })).sign_in) {
+        invite = null; showForm("login"); $("login-done").textContent = "Password saved. Now sign in with it."; $("login-done").hidden = false;
+        return;
+      }
+    }
     else if (mode === "setup") await api("setup", "POST", { key: $("setup-key").value, name: $("setup-name").value, email: $("email").value, password });
-    else await api("login", "POST", { email: $("email").value, password });
-    invite = null; $("login-form").reset(); await refresh();
+    else {
+      const sent = { email: $("email").value, password };
+      if ((await api("login", "POST", sent)).need_code) { showForm("code"); waiting = sent; firstField(); return; }
+    }
+    invite = waiting = null; $("login-form").reset(); await refresh();
   } catch (x) { error.textContent = x.message; if (mode === "invite" && /link/.test(x.message)) { invite = null; } }
 };
 $("retry").onclick = refresh;

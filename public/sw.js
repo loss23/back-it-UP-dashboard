@@ -1,7 +1,7 @@
 // Lets the dashboard be installed, and open to a clear message when there is no connection.
 // Always asks the network first, so updates show at once. Nothing from /api is ever saved on the device.
 const CACHE = "back-it-up-1";
-const SHELL = ["/", "/style.css", "/app.js", "/fox.svg"];
+const SHELL = ["/", "/style.css", "/app.js", "/qr.js", "/fox.svg"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()));

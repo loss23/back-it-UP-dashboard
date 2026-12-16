@@ -1,0 +1,16 @@
+:root{--ink:#14203a;--dim:#5a6884;--line:#dbe1ec;--fox:#c8500f;--good:#2c9467;--part:#e0a526;--bad:#cf3b4a;font:15px/1.5 "Segoe UI",system-ui,sans-serif;color:var(--ink);background:#e9edf4}
+*{box-sizing:border-box}body{margin:0}h1,h2{font-family:Bahnschrift,"Segoe UI",system-ui,sans-serif;font-weight:500;text-wrap:balance;margin:0}
+nav{display:flex;flex-wrap:wrap;gap:1rem;align-items:center;padding:1rem 1.5rem;background:var(--ink);color:#fff}
+nav a{color:#ffbd8a;margin-left:auto}select,button{font:inherit;padding:.45rem .85rem;border-radius:6px;border:1px solid #8fa0c0;background:#fff;color:var(--ink)}button{background:#ff9447;border-color:#ff9447;font-weight:600;cursor:pointer}
+:focus-visible{outline:2px solid #ff9447;outline-offset:2px}
+main{max-width:52rem;margin:1.5rem auto;padding:3rem;background:#fff}
+.top{display:flex;align-items:center;gap:.8rem;padding-bottom:1.2rem;border-bottom:3px solid var(--fox);margin-bottom:2rem}.top strong{display:block;font-size:1.1rem}.top span{color:var(--dim)}.top div:last-child{margin-left:auto;text-align:right}
+h1{font-size:2rem;line-height:1.2;margin-bottom:.8rem}h2{font-size:1.2rem;margin:2.2rem 0 .6rem}p{max-width:65ch;margin:.6rem 0}
+.pc{padding:1rem 0;border-top:1px solid var(--line);break-inside:avoid}.pc header{display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap}.pc b{font-size:1.05rem}.pc small,.key{color:var(--dim);font-size:.9rem}
+.ok{color:var(--good)}.warn{color:var(--bad)}.status{font-weight:600}
+.days{display:grid;grid-template-columns:repeat(31,1fr);gap:2px;margin:.6rem 0 .3rem}.days i{height:22px;border-radius:2px;background:#e6eaf2;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.days .good,.key .good{background:var(--good)}.days .part,.key .part{background:var(--part)}.days .bad,.key .bad{background:var(--bad)}.days .off{background:none;border:1px solid var(--line)}
+.key{display:flex;flex-wrap:wrap;gap:.3rem 1.2rem;margin-top:1rem}.key i{display:inline-block;width:10px;height:14px;border-radius:2px;background:#e6eaf2;vertical-align:-2px;margin-right:.4rem;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+footer{margin-top:2.5rem;padding-top:1rem;border-top:1px solid var(--line);color:var(--dim);font-size:.9rem;break-inside:avoid}li{margin:.4rem 0;max-width:65ch}
+@media(max-width:600px){main{padding:1.5rem 1rem;margin:0}.top div:last-child{display:none}}
+@media print{:root{background:#fff;font-size:11pt}nav{display:none}main{margin:0;padding:0;max-width:none}@page{margin:1.6cm}}
