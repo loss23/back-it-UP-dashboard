@@ -2,6 +2,7 @@
 // There is deliberately no command to read files, restore, change what or where a PC backs up,
 // or run anything else. An update can only be one that SmartFox signed. So a stolen dashboard account cannot be used to take over a computer.
 
+import { ADDRESS, seal, sendMail, unseal } from "./mail.js";
 import { newSecret, stepOf } from "./totp.js";
 import { fromUrl64, isPushService, sendPush, senderKeys } from "./push.js";
 
@@ -650,9 +651,102 @@ async function settingsRoute(request, env, user) {
       await notify({ ...(await getSettings(env)), ...values }, "Good", "SmartFox Den dashboard: test alert", [["Result", "Alerts are working."]]);
     } catch (error) { throw new HttpError(502, "The test was not delivered: " + error.message); }
   }
-  await env.DB.batch(Object.entries(values).map(([k, v]) =>
-    env.DB.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").bind(k, v)));
+  await saveSettings(env, values);
   return json({ ok: true });
+}
+
+// ---------------------------------------------------------------- tickets by email
+
+const saveSettings = (env, values) => env.DB.batch(Object.entries(values).map(([k, v]) =>
+  env.DB.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").bind(k, v)));
+
+async function mailFrom(env, saved) {
+  return { ...saved.mail, secret: saved.mail.sealed ? await unseal(env, saved.mail.sealed) : "" };
+}
+const ticketSettings = (settings) => { const t = JSON.parse(settings.tickets || "{}"); return t.mail ? t : null; };
+
+async function ticketsRoute(request, env, url) {
+  const saved = ticketSettings(await getSettings(env));
+  if (request.method === "GET") {
+    if (!saved) return json({ on: false });
+    const { sealed, ...mail } = saved.mail; // never send the password back
+    return json({ on: saved.on, to: saved.to, mail, has_secret: Boolean(sealed), last: saved.last ?? null, error: saved.error ?? "", now: now() });
+  }
+  if (request.method !== "PUT") throw new HttpError(405, "Not allowed.");
+  const body = await readJson(request, 8192), given = body.mail ?? {}, secret = typeof given.secret === "string" ? given.secret.slice(0, 500) : "";
+  const mail = { kind: given.kind === "microsoft" ? "microsoft" : "smtp", from: text(given.from, 200) }, to = text(body.to, 200);
+  if (!ADDRESS.test(to)) throw new HttpError(400, "Check the address that tickets go to.");
+  if (!ADDRESS.test(mail.from)) throw new HttpError(400, "Check the address that tickets come from.");
+  if (mail.kind === "microsoft") {
+    Object.assign(mail, { tenant: text(given.tenant, 100), app: text(given.app, 100) });
+    if (!/^[A-Za-z0-9.-]{3,100}$/.test(mail.tenant) || !/^[0-9a-fA-F-]{36}$/.test(mail.app)) throw new HttpError(400, "Copy the tenant ID and application ID from the app's overview page in Microsoft Entra.");
+  } else {
+    Object.assign(mail, { server: text(given.server, 200).toLowerCase(), port: Number(given.port), user: text(given.user, 200) });
+    if (!/^[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$/.test(mail.server)) throw new HttpError(400, "Check the mail server's name, for example smtp.gmail.com.");
+    if (![465, 587, 2525].includes(mail.port)) throw new HttpError(400, "Use port 587 or 465.");
+  }
+  // A saved password only ever goes back to the place it was entered for.
+  const place = (m) => JSON.stringify([m.kind, m.tenant, m.app, m.server, m.user]);
+  if (secret) mail.sealed = await seal(env, secret);
+  else if (saved?.mail.sealed && place(saved.mail) === place(mail)) mail.sealed = saved.mail.sealed;
+  else throw new HttpError(400, mail.kind === "microsoft" ? "Enter the client secret." : "Enter the password.");
+  const next = { on: Boolean(body.on), to, mail, site: url.origin, last: saved?.last, error: "" };
+  if (body.test) {
+    try {
+      await sendMail(env, await mailFrom(env, next), { to, subject: "Test from SmartFox Den", body: "This is a test ticket from the SmartFox Den backup dashboard. Nothing is wrong, so you can close it.\n\n" + url.origin });
+    } catch (error) { throw new HttpError(502, "The test was not sent: " + String(error?.message ?? error).slice(0, 300)); }
+  }
+  await saveSettings(env, { tickets: JSON.stringify(next) });
+  return json({ ok: true });
+}
+
+const PROBLEMS = {
+  alarm: { title: "Possible ransomware", todo: "Disconnect the PC from the network and check it before doing anything else. Older versions of its files are being kept, so the good copies are safe." },
+  failed: { title: "Backup failed", todo: "Check that the backup drive or network share is connected and has room, then press Back up now in the dashboard." },
+  overdue: { title: "Backup overdue", todo: "Check that the PC is switched on and online, and that SmartFox Den is installed and running." },
+};
+
+/** What is wrong with a computer now. Failed already covers overdue, so one fault makes one ticket. */
+function problemsOf(d, settings, t) {
+  const found = [];
+  if (d.hold) found.push("alarm");
+  if (d.status === "failed") found.push("failed");
+  else if ((d.last_good ?? d.created) < t - Number(settings.overdue_hours) * HOUR) found.push("overdue");
+  return found;
+}
+
+/** One ticket for each problem, and no more about it until it is over. Runs every 15 minutes, so a failed send is tried again. */
+async function openTickets(env, settings, t) {
+  const saved = ticketSettings(settings);
+  if (!saved?.on) return;
+  const { results } = await env.DB.prepare(`SELECT d.id, d.name, d.client, d.created, d.last_seen, d.version, d.tickets, json_extract(d.info, '$.hold.why') AS hold, json_extract(d.info, '$.dest') AS dest,
+      (SELECT MAX(finished) FROM jobs WHERE device_id = d.id AND status != 'failed') AS last_good, j.status, j.reason, j.finished
+    FROM devices d LEFT JOIN jobs j ON j.rowid = (SELECT rowid FROM jobs WHERE device_id = d.id ORDER BY finished DESC, rowid DESC LIMIT 1) ORDER BY d.client, d.name`).all();
+  let mail = null, sent = 0, error = "";
+  const ago = (time) => { const h = Math.floor((t - time) / HOUR); return h < 1 ? "less than an hour ago" : h < 48 ? `${h} hour${h === 1 ? "" : "s"} ago` : `${Math.floor(h / 24)} days ago`; };
+  for (const d of results) {
+    const active = problemsOf(d, settings, t), before = d.tickets.split(" ").filter(Boolean), open = before.filter((p) => active.includes(p));
+    for (const kind of active) {
+      if (open.includes(kind) || error || sent >= 8) continue; // the rest follow in 15 minutes
+      const why = kind === "alarm" ? d.hold : kind === "failed" ? d.reason || "Not given" : d.last_good ? `No good backup for more than ${settings.overdue_hours} hours` : "It has never finished a backup";
+      try {
+        mail ??= await mailFrom(env, saved);
+        await sendMail(env, mail, { to: saved.to, subject: `${PROBLEMS[kind].title}: ${d.name} (${d.client})`, body: [
+          `${PROBLEMS[kind].title} on ${d.name}.`, "", `Client: ${d.client}`, `Computer: ${d.name}`, `Problem: ${why}`,
+          `Last good backup: ${d.last_good ? ago(d.last_good) : "none yet"}`, `Last seen: ${ago(d.last_seen)}`, `Backs up to: ${d.dest || "not set up yet"}`, "",
+          `What to do: ${PROBLEMS[kind].todo}`, "", `Open it in the dashboard: ${saved.site}/#pc=${d.id}`, "", "Sent by SmartFox Den. You get one ticket for each problem, and no reminders while it lasts.",
+        ].join("\n") });
+        open.push(kind); sent++;
+      } catch (e) { error = String(e?.message ?? e).slice(0, 300); }
+    }
+    // Saved after each computer, so a crash cannot send the same ticket again for the others.
+    if (open.join(" ") !== before.join(" ")) await env.DB.prepare("UPDATE devices SET tickets = ? WHERE id = ?").bind(open.join(" "), d.id).run();
+  }
+  if (error) console.error(JSON.stringify({ message: "ticket not sent", error }));
+  if (sent || error !== (saved.error ?? "")) {
+    // Only these two, in case an administrator is saving new settings at this moment.
+    await env.DB.prepare("UPDATE settings SET value = json_set(value, '$.error', ?, '$.last', ?) WHERE key = 'tickets'").bind(error, sent ? t : saved.last ?? null).run();
+  }
 }
 
 // ---------------------------------------------------------------- monthly reports
@@ -688,6 +782,7 @@ async function findNewestVersion(env) {
 async function housekeeping(env) {
   const t = now(), settings = await getSettings(env);
   await quietly(findNewestVersion(env), "looking for a new version");
+  await quietly(openTickets(env, settings, t), "opening tickets");
   await env.DB.batch([
     env.DB.prepare("DELETE FROM sessions WHERE expires < ?").bind(t),
     env.DB.prepare("DELETE FROM invites WHERE expires < ?").bind(t),
@@ -753,6 +848,7 @@ async function route(request, env, ctx) {
   if (is("POST", "/api/password")) return changePassword(request, env, user);
   if (area === "codes") { need(user, "organise"); return codesRoute(request, env, id); }
   if (url.pathname === "/api/settings") { need(user, "administer"); return settingsRoute(request, env, user); }
+  if (url.pathname === "/api/tickets") { need(user, "administer"); return ticketsRoute(request, env, url); }
   if (area === "users") { need(user, "administer"); return usersRoute(request, env, user, id, action); }
   throw new HttpError(404, "Not found.");
 }

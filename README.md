@@ -61,6 +61,44 @@ are made automatically, so there is nothing to set up.
 Press **Monthly report** beside a client's name, choose the month, and print it or save it as a PDF. People whose account
 is limited to one client can open that client's report themselves.
 
+## Tickets by email
+
+Under **Alerts > Tickets by email**, an administrator can have the dashboard email a ticket system, such as Vision at
+IT@smartfox.us, when a backup fails, a PC is overdue or files change the way ransomware changes them. Each problem gets
+one ticket, sent within 15 minutes. If it is fixed and comes back later, it gets a new one. Use **Save and send a test** first.
+
+The password or client secret is stored encrypted with `SETUP_KEY`. If you change `SETUP_KEY`, type it in again.
+
+### Microsoft 365
+
+This lets the dashboard send from one mailbox, with nobody's password.
+
+1. Make a mailbox to send from, for example a shared mailbox called den@smartfox.us. Use a different address from the
+   one tickets go to.
+2. In the Microsoft Entra admin center, open **App registrations > New registration**, name it SmartFox Den and register
+   it. Copy the **Directory (tenant) ID** and **Application (client) ID**.
+3. Under **Certificates & secrets**, make a client secret and copy its **Value**. Note when it expires: tickets stop
+   on that day until you enter a new one.
+4. Do not add the Mail.Send permission in Entra. That would let the app send as everyone in the company.
+5. Open the same app under **Enterprise applications** and copy its **Object ID**. It is not the one in App registrations.
+6. In Exchange Online PowerShell, with your own values:
+
+   ```powershell
+   Connect-ExchangeOnline
+   New-ServicePrincipal -AppId APPLICATION_ID -ObjectId OBJECT_ID -DisplayName "SmartFox Den"
+   New-ManagementScope -Name "SmartFox Den mailbox" -RecipientRestrictionFilter "PrimarySmtpAddress -eq 'den@smartfox.us'"
+   New-ManagementRoleAssignment -App APPLICATION_ID -Role "Application Mail.Send" -CustomResourceScope "SmartFox Den mailbox"
+   Test-ServicePrincipalAuthorization -Identity APPLICATION_ID -Resource den@smartfox.us
+   ```
+
+   The last line should show **InScope: True**. Run it for another mailbox too, which should show False.
+7. Enter the two IDs and the secret in the dashboard. Microsoft can take up to two hours to let the app send.
+
+### Another mail server
+
+Enter its name, port, sign-in name and password. The server must offer encryption (TLS). For Microsoft 365 use the steps
+above instead, because Microsoft is retiring sign-in by password for sending mail.
+
 ## What the dashboard can do to a PC
 
 Start or stop a backup, change the daily time, change how long old versions are kept (at least 7 days), install an

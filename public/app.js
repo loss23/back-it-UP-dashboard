@@ -249,6 +249,7 @@ $("open-settings").onclick = async () => {
     $("webhook").value = ""; $("overdue").value = s.overdue_hours; $("alert-failed").checked = s.alert_failed; $("alert-overdue").checked = s.alert_overdue; $("require-totp").checked = s.require_totp;
     $("webhook-now").textContent = s.webhook_host ? `Now sending to ${s.webhook_host}. Leave empty to keep it.` : "No chat link yet.";
     $("settings").querySelector(".error").textContent = ""; $("settings").showModal();
+    const t = await api("tickets"); $("tickets-now").textContent = !t.on ? "Off" : t.error ? "Not working" : "On, to " + t.to;
   } catch (error) { $("stale").textContent = error.message; }
 };
 $("settings-form").onsubmit = async (e) => {
@@ -256,6 +257,32 @@ $("settings-form").onsubmit = async (e) => {
   const body = { overdue_hours: Number($("overdue").value), alert_failed: $("alert-failed").checked, alert_overdue: $("alert-overdue").checked, require_totp: $("require-totp").checked, test: e.submitter?.value === "test" };
   if ($("webhook").value.trim()) body.webhook = $("webhook").value;
   try { await api("settings", "PUT", body); $("settings").close(); refresh(); } catch (error) { fail("settings")(error); }
+};
+function paintMail() {
+  for (const part of document.querySelectorAll("[data-mail]")) { part.hidden = part.dataset.mail !== $("tk-kind").value; }
+}
+$("tk-kind").onchange = paintMail;
+$("open-tickets").onclick = async () => {
+  try {
+    const t = await api("tickets"), m = t.mail ?? { kind: "microsoft" };
+    $("tk-form").reset();
+    $("tk-on").checked = t.mail ? t.on : true; $("tk-to").value = t.to ?? "IT@smartfox.us"; $("tk-from").value = m.from ?? ""; $("tk-kind").value = m.kind;
+    $("tk-tenant").value = m.tenant ?? ""; $("tk-app").value = m.app ?? ""; $("tk-server").value = m.server ?? ""; $("tk-port").value = m.port ?? 587; $("tk-user").value = m.user ?? "";
+    for (const id of ["tk-client-secret", "tk-password"]) $(id).placeholder = t.has_secret ? "Saved. Leave empty to keep it" : "";
+    $("tk-state").className = t.error ? "error" : "dim"; $("tk-state").textContent = t.error ? "The last ticket was not sent, and will be tried again: " + t.error : t.last ? "Last ticket sent " + ago(t.last, t.now) + "." : "";
+    $("tickets").querySelector(".error[role]").textContent = ""; paintMail(); $("settings").close(); $("tickets").showModal();
+  } catch (error) { fail("settings")(error); }
+};
+$("tk-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const kind = $("tk-kind").value, test = e.submitter?.value === "test", note = $("tickets").querySelector(".error[role]");
+  const mail = kind === "microsoft" ? { tenant: $("tk-tenant").value, app: $("tk-app").value, secret: $("tk-client-secret").value } : { server: $("tk-server").value, port: Number($("tk-port").value), user: $("tk-user").value, secret: $("tk-password").value };
+  note.textContent = ""; if (e.submitter) e.submitter.disabled = true;
+  try {
+    await api("tickets", "PUT", { on: $("tk-on").checked, to: $("tk-to").value, test, mail: { kind, from: $("tk-from").value, ...mail } });
+    if (test) { $("tk-state").className = "ok"; $("tk-state").textContent = `Saved, and a test was sent to ${$("tk-to").value}. Check that it became a ticket.`; } else $("tickets").close();
+  } catch (error) { note.textContent = error.message; }
+  if (e.submitter) e.submitter.disabled = false;
 };
 for (const button of document.querySelectorAll("dialog .close")) button.onclick = () => button.closest("dialog").close();
 $("search").oninput = () => data && draw();

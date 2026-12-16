@@ -107,6 +107,7 @@
 
 <dialog id="settings"><div class="body">
   <h2>Alerts and security</h2>
+  <p class="row"><button id="open-tickets">Tickets by email</button> <span class="dim" id="tickets-now"></span></p>
   <form id="settings-form">
     <p class="dim">These go to the chat link below, and to everyone who turned on notifications on their phone.</p>
     <label>Chat link <input id="webhook" type="url" autocomplete="off" placeholder="Teams, Slack or Discord webhook link"></label>
@@ -137,6 +138,32 @@
     <p class="dim">At least 12 characters. Your other devices are signed out.</p>
     <p class="error" role="alert"></p>
     <div class="row"><button class="go">Change password</button><button type="button" id="sign-out">Sign out</button><button type="button" class="close">Close</button></div>
+  </form>
+</div></dialog>
+
+<dialog id="tickets"><div class="body">
+  <h2>Tickets by email</h2>
+  <p class="dim">Emails your ticket system when a backup fails, a PC is overdue, or files change the way ransomware changes them. One ticket for each problem, within 15 minutes.</p>
+  <p id="tk-state"></p>
+  <form id="tk-form">
+    <label class="tick"><input type="checkbox" id="tk-on"> Send tickets</label>
+    <label>Send tickets to <input id="tk-to" type="email" required></label>
+    <label>Send from <input id="tk-from" type="email" required placeholder="For example den@smartfox.us"></label>
+    <label>Using <select id="tk-kind"><option value="microsoft">Microsoft 365</option><option value="smtp">Another mail server</option></select></label>
+    <div class="stack" data-mail="microsoft">
+      <p class="dim">A Microsoft 365 administrator sets this up once. <a href="https://github.com/loss23/back-it-UP-dashboard#tickets-by-email" target="_blank" rel="noopener">See the steps</a></p>
+      <label>Directory (tenant) ID <input id="tk-tenant" autocomplete="off" spellcheck="false"></label>
+      <label>Application (client) ID <input id="tk-app" autocomplete="off" spellcheck="false"></label>
+      <label>Client secret <input id="tk-client-secret" type="password" autocomplete="new-password"></label>
+    </div>
+    <div class="stack" data-mail="smtp">
+      <label>Mail server <input id="tk-server" autocomplete="off" spellcheck="false" placeholder="smtp.gmail.com"></label>
+      <label>Port <select id="tk-port"><option>587</option><option>465</option><option>2525</option></select></label>
+      <label>Sign-in name <input id="tk-user" autocomplete="off"></label>
+      <label>Password <input id="tk-password" type="password" autocomplete="new-password"></label>
+    </div>
+    <p class="error" role="alert"></p>
+    <div class="row"><button class="go" value="save">Save</button><button value="test">Save and send a test</button><button type="button" class="close">Close</button></div>
   </form>
 </div></dialog>
 
