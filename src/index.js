@@ -8,10 +8,11 @@ import { fromUrl64, isPushService, sendPush, senderKeys } from "./push.js";
 
 const MIN = 60, HOUR = 3600, DAY = 86400;
 const SESSION_SECONDS = 12 * HOUR, LONG_SESSION = 30 * DAY; // the long one only after a second step
-const KINDS = ["run", "stop", "schedule", "keep_days", "update", "clear_alarm"];
+const KINDS = ["run", "stop", "schedule", "keep_days", "update", "clear_alarm", "test", "browse", "restore"];
+const POINT = /^\d{4}-\d\d-\d\d_\d{6}$/; // when a backup was made, in the PC's own time
 const RELEASES = "https://github.com/loss23/back-it-UP-dashboard/releases/latest";
 const VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/;
-const DEFAULTS = { overdue_hours: "48", webhook: "", alert_failed: "1", alert_overdue: "1", latest_version: "", require_totp: "0" };
+const DEFAULTS = { overdue_hours: "48", webhook: "", alert_failed: "1", alert_overdue: "1", alert_early: "1", latest_version: "", require_totp: "0" };
 
 class HttpError extends Error {
   constructor(status, message, extra = {}) { super(message); this.status = status; this.extra = extra; }
@@ -163,14 +164,31 @@ async function enroll(request, env) {
   return json({ device_id: id, token, client: row.client });
 }
 
-function cleanInfo(info) {
+function cleanInfo(info, t) {
   if (!info || typeof info !== "object") return null;
+  const r = info.restore;
   return JSON.stringify({
     sources: (Array.isArray(info.sources) ? info.sources : []).slice(0, 30).map((s) => text(s, 260)),
     dest: text(info.dest, 260), keep_days: count(info.keep_days, 3650), schedule: text(info.schedule, 10),
     excludes: count(info.excludes, 10000), free: info.free == null ? null : count(info.free), admin: Boolean(info.admin),
     service: Boolean(info.service), update_error: text(info.update_error, 300),
+    size: info.size == null ? null : count(info.size), doing: ["test", "restore"].includes(info.doing) ? info.doing : "backup",
+    disks: (Array.isArray(info.disks) ? info.disks : []).slice(0, 8).map((d) => ({ name: text(d?.name, 80) || "A drive", why: text(d?.why, 80) })),
+    restore: r && typeof r === "object" ? { finished: t - count(r.age, 400 * DAY), status: ["ok", "skipped", "cancelled"].includes(r.status) ? r.status : "failed",
+      to: text(r.to, 260), files: count(r.files), skipped: count(r.skipped), reason: text(r.reason, 300) } : null,
     hold: info.hold && typeof info.hold === "object" ? { since: count(info.hold.since), why: text(info.hold.why, 300) } : null,
+  });
+}
+
+/** The names in one folder of a backup. They come from the PC, so only the expected shape is kept. */
+function cleanListing(data) {
+  if (!data || typeof data !== "object") return "";
+  const string = (v, max) => typeof v === "string" ? v.slice(0, max) : "";
+  return JSON.stringify({
+    path: string(data.path, 1000), when: POINT.test(data.when) ? data.when : "", more: data.more === true,
+    points: (Array.isArray(data.points) ? data.points : []).filter((p) => POINT.test(p)).slice(0, 60),
+    items: (Array.isArray(data.items) ? data.items : []).slice(0, 500).filter((i) => Array.isArray(i) && typeof i[0] === "string")
+      .map(([name, bytes, changed]) => [name.slice(0, 260), bytes === null ? null : count(bytes), count(changed)]),
   });
 }
 
@@ -178,9 +196,9 @@ async function sync(request, env, ctx) {
   const token = (request.headers.get("Authorization") ?? "").replace(/^Bearer /, "");
   const device = token && await env.DB.prepare("SELECT id, name, client FROM devices WHERE token_hash = ?").bind(await sha256(token)).first();
   if (!device) throw new HttpError(401, "This computer is not connected to the dashboard any more.");
-  const body = await readJson(request), t = now(), work = [];
+  const body = await readJson(request, 256 * 1024), t = now(), work = [];
 
-  const info = cleanInfo(body.info);
+  const info = cleanInfo(body.info, t), test = body.info?.test;
   const running = body.state === "running", known = running || body.state === "idle";
   work.push(env.DB.prepare(`UPDATE devices SET last_seen = ?, version = ?, os = ?, info = COALESCE(?, info),
       state = COALESCE(?, state), progress = COALESCE(?, progress) WHERE id = ?`)
@@ -195,8 +213,13 @@ async function sync(request, env, ctx) {
       .bind(j.id, device.id, t - count(j.age, 60 * DAY), j.status, text(j.reason, 300), count(j.copied), count(j.bytes), count(j.skipped), count(j.online_only), count(j.seconds), text(j.alarm, 300)));
   }
   for (const r of (Array.isArray(body.results) ? body.results : []).slice(0, 20)) {
-    work.push(env.DB.prepare("UPDATE commands SET status = ?, message = ? WHERE id = ? AND device_id = ? AND status = 'sent'")
-      .bind(r?.ok ? "done" : "failed", text(r?.message, 200), text(r?.id, 40), device.id));
+    work.push(env.DB.prepare("UPDATE commands SET status = ?, message = ?, data = CASE kind WHEN 'browse' THEN ? ELSE '' END WHERE id = ? AND device_id = ? AND status = 'sent'")
+      .bind(r?.ok ? "done" : "failed", text(r?.message, 200), cleanListing(r?.data), text(r?.id, 40), device.id));
+  }
+  // The PC repeats its last restore test until the next one. The id makes it count once.
+  if (test && /^[0-9a-f-]{36}$/.test(test.id)) {
+    work.push(env.DB.prepare("INSERT OR IGNORE INTO restore_tests (id, device_id, finished, ok, files, compared, reason) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .bind(test.id, device.id, t - count(test.age, 400 * DAY), test.ok === true ? 1 : 0, count(test.files), count(test.compared), text(test.reason, 300)));
   }
   if (jobs.some((j) => j.status !== "failed")) work.push(env.DB.prepare("UPDATE devices SET overdue_alerted = 0 WHERE id = ?").bind(device.id));
   const outcome = await env.DB.batch(work);
@@ -538,6 +561,8 @@ async function overview(env, user) {
         (SELECT MAX(finished) FROM jobs WHERE device_id = d.id AND status != 'failed') AS last_good,
         (SELECT json_object('status', status, 'reason', reason, 'finished', finished, 'skipped', skipped, 'alarm', alarm)
            FROM jobs WHERE device_id = d.id ORDER BY finished DESC, rowid DESC LIMIT 1) AS last_job,
+        d.warned, (SELECT json_object('finished', finished, 'ok', ok, 'files', files, 'compared', compared, 'reason', reason)
+           FROM restore_tests WHERE device_id = d.id ORDER BY finished DESC, rowid DESC LIMIT 1) AS last_test,
         (SELECT COUNT(*) FROM commands WHERE device_id = d.id AND status = 'pending' AND kind = 'run' AND created > ?1) AS waiting,
         (SELECT COUNT(*) FROM commands WHERE device_id = d.id AND kind = 'update' AND (status = 'pending' AND created > ?1 - 518400 OR status IN ('sent', 'done') AND created > ?1 + 85800)) AS updating
       FROM devices d WHERE ?2 = '' OR d.client = ?2 ORDER BY d.client COLLATE NOCASE, d.name COLLATE NOCASE`).bind(t - DAY, user.client).all(),
@@ -549,23 +574,26 @@ async function overview(env, user) {
     me: { two_step: Boolean(user.two_step), must_two_step: settings.require_totp === "1", name: user.name, email: user.email, role: user.role, client: user.client, control: may.control(user), organise: may.organise(user), administer: may.administer(user) },
     asking: asking.n, latest: settings.latest_version,
     now: t, overdue_hours: Number(settings.overdue_hours), recent: recent.results,
-    devices: devices.results.map((d) => ({ ...d, info: JSON.parse(d.info), last_job: d.last_job && JSON.parse(d.last_job) })),
+    devices: devices.results.map(({ warned, ...d }) => {
+      const info = JSON.parse(d.info), last_test = d.last_test && JSON.parse(d.last_test);
+      return { ...d, info, last_test, last_job: d.last_job && JSON.parse(d.last_job), early: earlyOf(info, last_test, warned) };
+    }),
   });
 }
 
-async function deviceRoute(request, env, user, id, action) {
+async function deviceRoute(request, env, user, id, action, url) {
   const device = await env.DB.prepare("SELECT id FROM devices WHERE id = ?1 AND (?2 = '' OR client = ?2)").bind(id, user.client).first();
   if (!device) throw new HttpError(404, "That computer is no longer in the dashboard.");
   if (request.method === "GET" && !action) {
     const [jobs, commands] = await env.DB.batch([
       env.DB.prepare("SELECT finished, status, reason, copied, bytes, skipped, online_only, seconds, alarm FROM jobs WHERE device_id = ? ORDER BY finished DESC, rowid DESC LIMIT 30").bind(id),
-      env.DB.prepare("SELECT id, kind, args, created, status, message, who FROM commands WHERE device_id = ? ORDER BY created DESC LIMIT 8").bind(id),
+      env.DB.prepare("SELECT id, kind, args, created, status, message, who FROM commands WHERE device_id = ? AND kind != 'browse' ORDER BY created DESC LIMIT 8").bind(id),
     ]);
     return json({ now: now(), jobs: jobs.results, commands: commands.results.map((c) => ({ ...c, args: JSON.parse(c.args) })) });
   }
   if (request.method === "DELETE" && !action) {
     need(user, "administer");
-    await env.DB.batch(["DELETE FROM jobs WHERE device_id = ?", "DELETE FROM commands WHERE device_id = ?", "DELETE FROM devices WHERE id = ?"]
+    await env.DB.batch(["DELETE FROM jobs WHERE device_id = ?", "DELETE FROM commands WHERE device_id = ?", "DELETE FROM restore_tests WHERE device_id = ?", "DELETE FROM devices WHERE id = ?"]
       .map((sql) => env.DB.prepare(sql).bind(id)));
     return json({ ok: true });
   }
@@ -576,11 +604,23 @@ async function deviceRoute(request, env, user, id, action) {
     await env.DB.prepare("UPDATE devices SET name = ?, client = ? WHERE id = ?").bind(name, client, id).run();
     return json({ ok: true });
   }
+  if (request.method === "GET" && action === "browse") {
+    need(user, "control");
+    const asked = await env.DB.prepare("SELECT status, message, data FROM commands WHERE id = ? AND device_id = ? AND kind = 'browse'").bind(text(url.searchParams.get("id"), 40), id).first();
+    if (!asked) throw new HttpError(404, "That list has expired. Open the folder again.");
+    return json({ status: asked.status, message: asked.message, data: asked.data ? JSON.parse(asked.data) : null });
+  }
   if (request.method === "POST" && action === "command") {
     need(user, "control");
-    const body = await readJson(request);
+    const body = await readJson(request), made = crypto.randomUUID();
     let args = {};
     if (!KINDS.includes(body.kind)) throw new HttpError(400, "Unknown command.");
+    if (body.kind === "browse" || body.kind === "restore") {
+      const { path = "", when = "" } = body;
+      if (typeof path !== "string" || path.length > 1000 || /[\u0000-\u001f]/.test(path) || path.split(/[\\/]/).includes("..") || body.kind === "restore" && !path) throw new HttpError(400, "Choose a folder or file.");
+      if (when !== "" && !POINT.test(when)) throw new HttpError(400, "Choose one of the listed backups.");
+      args = { path, when };
+    }
     if (body.kind === "schedule") {
       if (body.time !== "off" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(body.time)) throw new HttpError(400, "Give the time as HH:MM.");
       args = { time: body.time };
@@ -599,9 +639,9 @@ async function deviceRoute(request, env, user, id, action) {
     await env.DB.batch([
       env.DB.prepare("DELETE FROM commands WHERE device_id = ? AND kind = ? AND status = 'pending'").bind(id, body.kind),
       env.DB.prepare("INSERT INTO commands (id, device_id, kind, args, created, who) VALUES (?, ?, ?, ?, ?, ?)")
-        .bind(crypto.randomUUID(), id, body.kind, JSON.stringify(args), now(), user.name),
+        .bind(made, id, body.kind, JSON.stringify(args), now(), user.name),
     ]);
-    return json({ ok: true });
+    return json({ ok: true, id: made });
   }
   throw new HttpError(405, "Not allowed.");
 }
@@ -630,13 +670,14 @@ async function codesRoute(request, env, id) {
 async function settingsRoute(request, env, user) {
   if (request.method === "GET") {
     const s = await getSettings(env);
-    return json({ overdue_hours: Number(s.overdue_hours), alert_failed: s.alert_failed === "1", alert_overdue: s.alert_overdue === "1",
+    return json({ overdue_hours: Number(s.overdue_hours), alert_failed: s.alert_failed === "1", alert_overdue: s.alert_overdue === "1", alert_early: s.alert_early === "1",
       require_totp: s.require_totp === "1", webhook_host: s.webhook ? new URL(s.webhook).hostname : "" }); // never send the link itself back
   }
   if (request.method !== "PUT") throw new HttpError(405, "Not allowed.");
   const body = await readJson(request), hours = Number(body.overdue_hours);
   if (!Number.isInteger(hours) || hours < 6 || hours > 24 * 60) throw new HttpError(400, "Choose between 6 hours and 60 days.");
   const values = { overdue_hours: String(hours), alert_failed: body.alert_failed ? "1" : "0", alert_overdue: body.alert_overdue ? "1" : "0" };
+  if (typeof body.alert_early === "boolean") values.alert_early = body.alert_early ? "1" : "0";
   if (typeof body.require_totp === "boolean") {
     if (body.require_totp && !user.two_step) throw new HttpError(400, "Turn on two-step sign-in for yourself first, under your name.");
     values.require_totp = body.require_totp ? "1" : "0";
@@ -706,29 +747,70 @@ const PROBLEMS = {
   overdue: { title: "Backup overdue", todo: "Check that the PC is switched on and online, and that SmartFox Den is installed and running." },
 };
 
+// Things that go wrong before a backup does.
+Object.assign(PROBLEMS, {
+  untested: { title: "Restore test failed", todo: "Press Back up now, so damaged copies are made again, and then Test a restore. If it fails again, replace the backup drive." },
+  drive: { title: "A drive may be failing", todo: "Check that the newest backup is good, then replace the drive soon." },
+  full: { title: "Backup drive nearly full", todo: "Make room on it, keep old versions for fewer days, or move to a bigger drive. Backups stop when it is full." },
+});
+const gigabytes = (n) => (n / 1024 ** 3).toFixed(n < 10 * 1024 ** 3 ? 1 : 0) + " GB";
+
+/** `before` lists what was already wrong, so a drive that hovers around the limit is mentioned once. */
+function earlyOf(info, test, before = "") {
+  const found = [], known = before.split(" "), limit = Math.min(info.size * 0.1, 50 * 1024 ** 3);
+  if (test && !test.ok) found.push({ kind: "untested", why: test.reason || "Not given" });
+  if (info.disks?.length) found.push({ kind: "drive", why: info.disks.map((d) => `${d.name}: ${d.why}`).join(". ") });
+  if (info.size && info.free != null && info.free < limit * (known.includes("full") ? 1.5 : 1)) found.push({ kind: "full", why: `${gigabytes(info.free)} of ${gigabytes(info.size)} is free` });
+  return found;
+}
+
+/** Chat and phones hear about each early warning once. Tickets keep their own list. */
+async function warnEarly(env, settings, t) {
+  if (settings.alert_early !== "1") return;
+  const phones = await phonesFor(env, null);
+  if (!settings.webhook && !phones.length) return;
+  const { results } = await env.DB.prepare(`SELECT d.id, d.name, d.client, d.info, d.warned, (SELECT json_object('ok', ok, 'reason', reason)
+      FROM restore_tests WHERE device_id = d.id ORDER BY finished DESC, rowid DESC LIMIT 1) AS test FROM devices d ORDER BY d.client, d.name`).all();
+  let told = 0;
+  for (const d of results) {
+    const active = earlyOf(JSON.parse(d.info), d.test && JSON.parse(d.test), d.warned), before = d.warned.split(" ").filter(Boolean);
+    const open = before.filter((k) => active.some((p) => p.kind === k));
+    for (const { kind, why } of active) {
+      if (open.includes(kind) || told >= 8) continue; // the rest follow in 15 minutes
+      let reached = 0;
+      await quietly((async () => { reached += await sendPush(env, phones.filter((p) => !p.client || p.client === d.client), { title: `${PROBLEMS[kind].title}: ${d.name}`, body: `${d.client}. ${why.slice(0, 220)}`, tag: kind + "-" + d.id, pc: d.id }); })(), "early warning push");
+      if (settings.webhook) await quietly((async () => { await notify(settings, "Warning", `${PROBLEMS[kind].title}: ${d.name}`, [["Client", d.client], ["Computer", d.name], ["What", why], ["To do", PROBLEMS[kind].todo]]); reached++; })(), "early warning chat");
+      if (reached) { open.push(kind); told++; }
+    }
+    if (open.join(" ") !== before.join(" ")) await env.DB.prepare("UPDATE devices SET warned = ? WHERE id = ?").bind(open.join(" "), d.id).run();
+  }
+}
+
 /** What is wrong with a computer now. Failed already covers overdue, so one fault makes one ticket. */
 function problemsOf(d, settings, t) {
   const found = [];
   if (d.hold) found.push("alarm");
   if (d.status === "failed") found.push("failed");
   else if ((d.last_good ?? d.created) < t - Number(settings.overdue_hours) * HOUR) found.push("overdue");
-  return found;
+  return [...found, ...d.early.map((e) => e.kind)];
 }
 
 /** One ticket for each problem, and no more about it until it is over. Runs every 15 minutes, so a failed send is tried again. */
 async function openTickets(env, settings, t) {
   const saved = ticketSettings(settings);
   if (!saved?.on) return;
-  const { results } = await env.DB.prepare(`SELECT d.id, d.name, d.client, d.created, d.last_seen, d.version, d.tickets, json_extract(d.info, '$.hold.why') AS hold, json_extract(d.info, '$.dest') AS dest,
-      (SELECT MAX(finished) FROM jobs WHERE device_id = d.id AND status != 'failed') AS last_good, j.status, j.reason, j.finished
+  const { results } = await env.DB.prepare(`SELECT d.id, d.name, d.client, d.created, d.last_seen, d.version, d.tickets, d.info, json_extract(d.info, '$.hold.why') AS hold, json_extract(d.info, '$.dest') AS dest,
+      (SELECT MAX(finished) FROM jobs WHERE device_id = d.id AND status != 'failed') AS last_good, j.status, j.reason, j.finished,
+      (SELECT json_object('ok', ok, 'reason', reason) FROM restore_tests WHERE device_id = d.id ORDER BY finished DESC, rowid DESC LIMIT 1) AS test
     FROM devices d LEFT JOIN jobs j ON j.rowid = (SELECT rowid FROM jobs WHERE device_id = d.id ORDER BY finished DESC, rowid DESC LIMIT 1) ORDER BY d.client, d.name`).all();
   let mail = null, sent = 0, error = "";
   const ago = (time) => { const h = Math.floor((t - time) / HOUR); return h < 1 ? "less than an hour ago" : h < 48 ? `${h} hour${h === 1 ? "" : "s"} ago` : `${Math.floor(h / 24)} days ago`; };
   for (const d of results) {
+    d.early = earlyOf(JSON.parse(d.info), d.test && JSON.parse(d.test), d.tickets);
     const active = problemsOf(d, settings, t), before = d.tickets.split(" ").filter(Boolean), open = before.filter((p) => active.includes(p));
     for (const kind of active) {
       if (open.includes(kind) || error || sent >= 8) continue; // the rest follow in 15 minutes
-      const why = kind === "alarm" ? d.hold : kind === "failed" ? d.reason || "Not given" : d.last_good ? `No good backup for more than ${settings.overdue_hours} hours` : "It has never finished a backup";
+      const why = d.early.find((e) => e.kind === kind)?.why ?? (kind === "alarm" ? d.hold : kind === "failed" ? d.reason || "Not given" : d.last_good ? `No good backup for more than ${settings.overdue_hours} hours` : "It has never finished a backup");
       try {
         mail ??= await mailFrom(env, saved);
         await sendMail(env, mail, { to: saved.to, subject: `${PROBLEMS[kind].title}: ${d.name} (${d.client})`, body: [
@@ -756,15 +838,17 @@ async function report(url, env, user) {
   const client = text(url.searchParams.get("client"), 80), from = count(url.searchParams.get("from")), to = count(url.searchParams.get("to"));
   if (!client || user.client && user.client !== client) throw new HttpError(404, "There is no such client.");
   if (to <= from || to - from > 32 * DAY) throw new HttpError(400, "Choose one month.");
-  const [devices, jobs] = await env.DB.batch([
+  const [devices, jobs, tests] = await env.DB.batch([
     env.DB.prepare(`SELECT d.id, d.name, d.os, d.created, json_extract(d.info, '$.dest') AS dest, json_extract(d.info, '$.keep_days') AS keep_days,
         (SELECT MAX(finished) FROM jobs WHERE device_id = d.id AND status != 'failed' AND finished < ?2) AS last_good
       FROM devices d WHERE d.client = ?1 AND d.created < ?2 ORDER BY d.name COLLATE NOCASE`).bind(client, to),
     env.DB.prepare(`SELECT j.device_id AS d, j.finished AS f, j.status AS s, j.copied AS n, j.bytes AS b, j.alarm != '' AS a FROM jobs j JOIN devices d ON d.id = j.device_id
       WHERE d.client = ?1 AND j.finished >= ?2 AND j.finished < ?3 ORDER BY j.finished LIMIT 50000`).bind(client, from, to),
+    env.DB.prepare(`SELECT r.device_id AS d, r.finished AS f, r.ok, r.files AS n, r.compared AS c FROM restore_tests r JOIN devices d ON d.id = r.device_id
+      WHERE d.client = ?1 AND r.finished >= ?2 AND r.finished < ?3 ORDER BY r.finished LIMIT 5000`).bind(client, from, to),
   ]);
   if (!devices.results.length) throw new HttpError(404, "This client had no computers connected that month.");
-  return json({ now: now(), client, devices: devices.results, jobs: jobs.results });
+  return json({ now: now(), client, devices: devices.results, jobs: jobs.results, tests: tests.results });
 }
 
 // ---------------------------------------------------------------- every 15 minutes
@@ -783,6 +867,7 @@ async function housekeeping(env) {
   const t = now(), settings = await getSettings(env);
   await quietly(findNewestVersion(env), "looking for a new version");
   await quietly(openTickets(env, settings, t), "opening tickets");
+  await quietly(warnEarly(env, settings, t), "early warnings");
   await env.DB.batch([
     env.DB.prepare("DELETE FROM sessions WHERE expires < ?").bind(t),
     env.DB.prepare("DELETE FROM invites WHERE expires < ?").bind(t),
@@ -790,7 +875,8 @@ async function housekeeping(env) {
     env.DB.prepare("DELETE FROM codes WHERE expires < ?").bind(t),
     env.DB.prepare("DELETE FROM jobs WHERE finished < ?").bind(t - 400 * DAY),
     env.DB.prepare("UPDATE commands SET status = 'expired' WHERE status = 'pending' AND created < CASE kind WHEN 'stop' THEN ? WHEN 'update' THEN ? ELSE ? END").bind(t - 10 * MIN, t - 7 * DAY, t - DAY),
-    env.DB.prepare("DELETE FROM commands WHERE created < ?").bind(t - 90 * DAY),
+    env.DB.prepare("DELETE FROM commands WHERE created < ? OR kind = 'browse' AND created < ?").bind(t - 90 * DAY, t - HOUR), // file names go within the hour
+    env.DB.prepare("DELETE FROM restore_tests WHERE finished < ?").bind(t - 400 * DAY),
   ]);
   const phones = settings.alert_overdue === "1" ? await phonesFor(env, null) : [];
   if (settings.alert_overdue !== "1" || !settings.webhook && !phones.length) return;
@@ -843,7 +929,7 @@ async function route(request, env, ctx) {
   if (!user.two_step && (await getSettings(env)).require_totp === "1") throw new HttpError(403, "Set up two-step sign-in to carry on.", { need_two_step: true, name: user.name });
   if (is("GET", "/api/report")) return report(url, env, user);
   if (is("GET", "/api/overview")) return overview(env, user);
-  if (area === "devices" && id) return deviceRoute(request, env, user, id, action);
+  if (area === "devices" && id) return deviceRoute(request, env, user, id, action, url);
   if (area === "push") return pushRoute(request, env, user, id);
   if (is("POST", "/api/password")) return changePassword(request, env, user);
   if (area === "codes") { need(user, "organise"); return codesRoute(request, env, id); }

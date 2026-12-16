@@ -61,10 +61,31 @@ are made automatically, so there is nothing to set up.
 Press **Monthly report** beside a client's name, choose the month, and print it or save it as a PDF. People whose account
 is limited to one client can open that client's report themselves.
 
+## Restore files
+
+Open a PC and press **Restore files**. Choose the newest backup or an earlier one, then a folder or file. The PC puts
+it in a new folder, `C:\Restored files <date and time>`, so nothing is overwritten. Only administrators can open that
+folder. If what you restored came from one person's user folder, that person can open and copy it too, but not change it.
+Delete the folder when you are done.
+
+Files themselves never pass through the dashboard. While you look through a backup, the PC sends the names in the folder
+you opened, and those lists are deleted within about an hour. The path of anything you restore stays in the list of sent commands.
+Viewers cannot do this. Needs SmartFox Den 1.4.0.
+
+## Restore tests and early warnings
+
+Each PC restores up to 200 random files once a week after a good backup, compares them with the originals where those
+have not changed, and deletes the copies. The result is on the PC's page and in the monthly report. Damaged copies are
+made again by the next backup.
+
+The dashboard also warns when the backup drive is nearly full (less than 10% or 50 GB free, whichever is smaller) and
+when Windows says that a drive is failing. Many USB drives and all network drives do not report their health, so no
+warning does not prove that those are fine.
+
 ## Tickets by email
 
 Under **Alerts > Tickets by email**, an administrator can have the dashboard email a ticket system, such as Vision at
-IT@smartfox.us, when a backup fails, a PC is overdue or files change the way ransomware changes them. Each problem gets
+IT@smartfox.us, when a backup or restore test fails, a PC is overdue, a drive is failing or nearly full, or files change the way ransomware changes them. Each problem gets
 one ticket, sent within 15 minutes. If it is fixed and comes back later, it gets a new one. Use **Save and send a test** first.
 
 The password or client secret is stored encrypted with `SETUP_KEY`. If you change `SETUP_KEY`, type it in again.

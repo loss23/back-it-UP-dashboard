@@ -80,6 +80,7 @@ async function sendSmtp(mail, letter) {
   };
   const say = async (line, wanted, what) => { await writer.write(utf8(line + "\r\n")); return hear(wanted, what); };
   const talk = async () => {
+    await socket.opened.catch(() => { throw new Error(`cannot reach ${mail.server} on port ${mail.port}. Check the name and the port`); });
     take();
     await hear("2", "the connection");
     let offers = await say("EHLO smartfox-den", "2", "the greeting");

@@ -61,15 +61,17 @@ function health(d) {
   const { now, overdue_hours } = data, online = now - d.last_seen < 200;
   // Says something until a person has looked, whatever happened since.
   if (d.info.hold) return { key: "alarm", text: "Possible ransomware", note: d.info.hold.why, online };
-  if (d.state === "running" && online) return { key: "running", text: `Backing up, ${d.progress}%`, online };
+  if (d.state === "running" && online) return { key: "running", text: `${{ test: "Testing a restore", restore: "Restoring files" }[d.info.doing] ?? "Backing up"}, ${d.progress}%`, online };
   if (d.last_job?.status === "failed") return { key: "failed", text: "Last backup failed", note: d.last_job.reason, online };
   if (now - (d.last_good ?? d.created) > overdue_hours * HOUR) return { key: "overdue", text: "Overdue", online };
+  if (d.early.length) return { key: "early", text: early[d.early[0].kind], note: d.early[0].why, online };
   if (!d.last_good) return { key: "new", text: "Waiting for first backup", online };
   return { key: "ok", text: "Protected", note: d.last_job.skipped ? plural(d.last_job.skipped, "file") + " skipped" : "", online };
 }
+const early = { untested: "Restore test failed", drive: "A drive may be failing", full: "Backup drive nearly full" };
 const older = (a, b) => { const [x, y] = [a, b].map((v) => v.split(".").map(Number)); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] < y[i]; return false; };
 const canUpdate = (d) => Boolean(data.latest && d.version && older(d.version, data.latest));
-const groups = { all: "All", alarm: "Possible ransomware", failed: "Failed", overdue: "Overdue", running: "Backing up", new: "Waiting", ok: "Protected", offline: "Offline" };
+const groups = { all: "All", alarm: "Possible ransomware", failed: "Failed", overdue: "Overdue", early: "Early warnings", running: "Working", new: "Waiting", ok: "Protected", offline: "Offline" };
 const matches = (d, key) => key === "all" || (key === "offline" ? !d.health.online : d.health.key === key);
 
 function days(d) {
@@ -115,7 +117,7 @@ function row(d) {
 
 function draw() {
   for (const d of data.devices) d.health = health(d);
-  const all = data.devices, bad = all.filter((d) => ["alarm", "failed", "overdue"].includes(d.health.key)).length;
+  const all = data.devices, bad = all.filter((d) => ["alarm", "failed", "overdue", "early"].includes(d.health.key)).length;
   $("headline").textContent = !all.length ? "No computers connected yet" : bad ? `${bad} of ${plural(all.length, "computer")} need${bad === 1 ? "s" : ""} attention`
     : all.some((d) => d.health.key === "new") ? "No problems. Some computers are waiting for their first backup" : all.length === 1 ? "Your computer is protected" : `All ${all.length} computers are protected`;
   document.title = (bad ? `(${bad}) ` : "") + "SmartFox Den dashboard";
@@ -125,10 +127,10 @@ function draw() {
   const behind = data.me.organise ? all.filter((d) => canUpdate(d) && d.info.service && !d.updating) : [];
   $("updates").hidden = !behind.length;
   $("updates").replaceChildren(el("p", {}, `SmartFox Den ${data.latest} is ready for ${plural(behind.length, "computer")}. Try one first: open it and press Update.`), updateAll(behind));
-  const order = ["alarm", "failed", "overdue", "running", "new", "ok"], find = $("search").value.trim().toLowerCase();
+  const order = ["alarm", "failed", "overdue", "early", "running", "new", "ok"], find = $("search").value.trim().toLowerCase();
   const shown = all.filter((d) => matches(d, filter) && (d.name + " " + d.client).toLowerCase().includes(find));
   const byClient = Map.groupBy ? Map.groupBy(shown, (d) => d.client) : shown.reduce((m, d) => m.set(d.client, [...(m.get(d.client) ?? []), d]), new Map());
-  const worst = (list) => Math.min(...list.map((d) => order.indexOf(d.health.key)), 3); // clients with problems first
+  const worst = (list) => Math.min(...list.map((d) => order.indexOf(d.health.key)), 4); // clients with problems first
   const fleet = [...byClient].sort((a, b) => worst(a[1]) - worst(b[1]) || a[0].localeCompare(b[0])).map(([client, list]) => el("section", {}, el("h2", { class: "client" }, client, el("a", { href: "/report.html#" + encodeURIComponent(client), target: "_blank", rel: "noopener" }, "Monthly report")),
     ...list.sort((a, b) => order.indexOf(a.health.key) - order.indexOf(b.health.key) || a.name.localeCompare(b.name)).map(row)));
   if (!all.length) fleet.push(el("p", { class: "empty" }, data.me.organise ? "Press Add computers to make a code, then enter it in SmartFox Den on each PC. They show up here within a minute." : "Computers show up here once an administrator connects them."));
@@ -172,7 +174,7 @@ async function drawDevice() {
   const time = el("input", { type: "time", value: /^\d/.test(info.schedule) ? info.schedule : "20:00", "aria-label": "Daily time" });
   const keep = el("input", { type: "number", min: 0, max: 3650, value: info.keep_days ?? 30, "aria-label": "Days to keep old versions" });
   const name = el("input", { value: d.name, maxLength: 80 }), client = el("input", { value: d.client, maxLength: 80 });
-  const names = { run: "Back up now", stop: "Stop", schedule: "Change daily time", keep_days: "Change how long old versions are kept", update: "Update SmartFox Den", clear_alarm: "Mark the changes as expected" };
+  const names = { run: "Back up now", stop: "Stop", schedule: "Change daily time", keep_days: "Change how long old versions are kept", update: "Update SmartFox Den", clear_alarm: "Mark the changes as expected", test: "Test a restore", restore: "Restore" };
   const manage = data.me.control, own = data.me.organise;
   const states = { pending: h.online ? "Waiting" : "Waiting for the PC to come online", sent: "Sent", done: "Done", failed: "Did not work", expired: "Expired" };
   const results = { ok: "Backed up", skipped: "Backed up, files skipped", failed: "Failed" };
@@ -190,18 +192,24 @@ async function drawDevice() {
     el("p", {}, el("span", { class: "status " + h.key }, h.text), h.note ? `. ${h.note}` : ""), days(d), error,
     el("dl", {}, ...[["Client", d.client], ["Seen", h.online ? "Online now" : ago(d.last_seen, data.now)], ["Last good backup", d.last_good ? when(d.last_good) : "None yet"],
       ["Backs up", (info.sources ?? []).join(", ") || "Not set up on the PC yet"], ["To", info.dest || "Not set up on the PC yet"],
-      ["Free space there", info.free != null ? size(info.free) : "Unknown"], ["Left out", info.excludes ? plural(info.excludes, "pattern") : "Nothing extra"],
+      ["Free space there", info.free != null ? size(info.free) + (info.size ? " of " + size(info.size) : "") : "Unknown"],
+      ["Restore test", !d.last_test ? info.size ? "Runs by itself after the next good backup" : "Needs SmartFox Den 1.4.0" : d.last_test.ok ? `Passed ${ago(d.last_test.finished, data.now)}. ${plural(d.last_test.files, "file")} restored, ${d.last_test.compared.toLocaleString()} compared with the originals` : `Failed ${ago(d.last_test.finished, data.now)}`], ["Left out", info.excludes ? plural(info.excludes, "pattern") : "Nothing extra"],
       ["Runs as", info.service ? "Windows service, also when nobody is signed in" : info.admin ? "Administrator, while someone is signed in" : "Standard user, so other users' files are skipped"], ["System", d.os + ", SmartFox Den " + d.version]]
       .flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])),
     info.hold ? el("div", { class: "warn" }, el("p", {}, el("b", {}, "Check this PC before doing anything else. "), `${info.hold.why}. Noticed ${when(info.hold.since)}. Older versions are being kept, so the good copies are safe in the backup's history folder.`),
       own ? expected : "") : null,
+    ...d.early.map((p) => el("p", { class: "overdue" }, el("b", {}, early[p.kind] + ". "), p.why + ".")),
+    info.restore ? el("p", { class: info.restore.status === "failed" ? "overdue" : "" }, el("b", {}, `Last restore, ${ago(info.restore.finished, data.now)}. `),
+      info.restore.status === "failed" && !info.restore.files ? info.restore.reason : `${plural(info.restore.files, "file")} in ${info.restore.to || "no folder"} on the PC${info.restore.skipped ? `, ${info.restore.skipped.toLocaleString()} could not be restored` : ""}.${info.restore.status === "cancelled" ? " It was stopped early." : info.restore.status === "failed" ? " It did not finish: " + info.restore.reason : ""}`) : null,
     info.update_error ? el("p", { class: "overdue" }, info.update_error) : null,
     manage ? el("h3", {}, "Manage") : null,
     own && canUpdate(d) ? el("div", { class: "row" }, info.service ? el("button", { disabled: Boolean(d.updating), onclick: (e) => command(d, { kind: "update", version: data.latest }, e.target) }, d.updating ? `Updating to ${data.latest}` : `Update to ${data.latest}`)
       : el("span", { class: "dim" }, `Version ${data.latest} is out. This PC still runs the app without its setup program, so install the new one there by hand once.`)) : null,
     manage ? el("div", { class: "stack" },
-      el("div", { class: "row" }, h.key === "running" ? el("button", { onclick: (e) => command(d, { kind: "stop" }, e.target) }, "Stop this backup")
-        : el("button", { class: "go", disabled: Boolean(d.waiting), onclick: (e) => command(d, { kind: "run" }, e.target) }, d.waiting ? "Waiting for PC" : "Back up now")),
+      el("div", { class: "row" }, h.key === "running" ? el("button", { onclick: (e) => command(d, { kind: "stop" }, e.target) }, "Stop")
+        : el("button", { class: "go", disabled: Boolean(d.waiting), onclick: (e) => command(d, { kind: "run" }, e.target) }, d.waiting ? "Waiting for PC" : "Back up now"),
+        info.size && info.service && h.key !== "running" ? el("button", { onclick: () => openRestore(d) }, "Restore files") : "",
+        info.size && info.service && h.key !== "running" ? el("button", { onclick: (e) => command(d, { kind: "test" }, e.target) }, "Test a restore") : ""),
       el("div", { class: "row" }, el("label", {}, "Every day at", time), el("button", { onclick: (e) => command(d, { kind: "schedule", time: time.value }, e.target) }, "Set time"),
         el("button", { onclick: (e) => command(d, { kind: "schedule", time: "off" }, e.target) }, "Turn off")),
       el("div", { class: "row" }, el("label", {}, "Keep old versions for", keep, "days"), el("button", { onclick: (e) => command(d, { kind: "keep_days", days: Number(keep.value) }, e.target) }, "Set")),
@@ -212,13 +220,79 @@ async function drawDevice() {
       el("span", {}, when(j.finished))))) : el("p", { class: "dim" }, "No backups reported yet."),
     detail.commands.length ? el("h3", {}, "Sent from here") : null,
     detail.commands.length ? el("div", { class: "list" }, ...detail.commands.map((c) => el("div", {},
-      el("span", {}, names[c.kind] + (c.args.time ? `: ${c.args.time}` : c.args.version ? ` to ${c.args.version}` : c.args.days !== undefined ? `: ${c.args.days || "for ever"}` : "")),
+      el("span", {}, names[c.kind] + (c.args.time ? `: ${c.args.time}` : c.args.version ? ` to ${c.args.version}` : c.args.path ? ` ${windowsPath(c.args.path)}${c.args.when ? ", as of " + pointText(c.args.when) : ""}` : c.args.days !== undefined ? `: ${c.args.days || "for ever"}` : "")),
       el("span", {}, states[c.status] + (c.message ? ". " + c.message : ""), el("small", { class: "sub" }, `${c.who ? c.who + ", " : ""}${when(c.created)}`))))) : null,
     own ? el("h3", {}, "Details") : null,
     own ? el("form", { onsubmit: async (e) => { e.preventDefault(); try { await api("devices/" + id, "PATCH", { name: name.value, client: client.value }); document.activeElement.blur(); await refresh(); } catch (x) { error.textContent = x.message; } } },
       el("label", {}, "Name", name), el("label", {}, "Client", client), el("div", { class: "row" }, el("button", {}, "Save details"))) : null,
     el("div", { class: "row sub" }, data.me.administer ? remove : null, el("button", { onclick: () => $("device").close() }, "Close")),
     data.me.administer ? el("p", { class: "dim" }, "Removing only disconnects the PC. Its backups are not touched.") : null].filter(Boolean));
+}
+
+// ---------------------------------------------------------------- restoring
+
+const windowsPath = (path) => path.replace(/^UNC\//, "//").replace(/^([A-Z])(?=\/|$)/, "$1:").replaceAll("/", "\\");
+function pointText(point) {
+  const [, y, mo, d, h, mi] = /^(\d+)-(\d+)-(\d+)_(\d\d)(\d\d)/.exec(point).map(Number);
+  return new Date(y, mo - 1, d, h, mi).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+let rs = null; // what is being looked at; replaced on every step, so late answers are dropped
+
+function openRestore(d) {
+  $("device").close();
+  $("rs-title").textContent = "Restore files on " + d.name;
+  $("rs-when").replaceChildren(el("option", { value: "" }, "Newest backup"));
+  $("restore").showModal();
+  look(d, "", "");
+}
+$("restore").addEventListener("close", () => { rs = null; });
+$("rs-when").onchange = () => look(rs.d, rs.path, $("rs-when").value);
+
+async function look(d, path, when) {
+  const mine = rs = { d, path, when }, state = $("rs-state"), error = $("restore").querySelector(".error"), parts = path ? path.split("/") : [];
+  error.textContent = ""; $("rs-list").replaceChildren();
+  $("rs-path").replaceChildren(el("button", { onclick: () => look(d, "", when) }, "Backup"),
+    ...parts.flatMap((part, i) => [" \u203a ", el("button", { onclick: () => look(d, parts.slice(0, i + 1).join("/"), when) }, i || part.length > 1 ? part : part + ":")]));
+  $("rs-all").hidden = !path; askFirst($("rs-all"), "Restore this whole folder", path);
+  state.textContent = d.health.online ? "Asking the PC. The first answer can take a minute." : "The PC is offline. This opens when it comes back online.";
+  try {
+    const { id } = await api(`devices/${d.id}/command`, "POST", { kind: "browse", path, when });
+    for (const started = Date.now(); rs === mine;) {
+      await new Promise((go) => setTimeout(go, 1500));
+      if (rs !== mine) return;
+      const answer = await api(`devices/${d.id}/browse?id=${id}`);
+      if (rs !== mine) return;
+      if (answer.status === "failed") throw new Error(answer.message || "The PC could not open that folder.");
+      if (answer.status === "done" && answer.data) { paintFolder(answer.data); return; }
+      if (Date.now() - started > 180_000) throw new Error("The PC is not answering. Check that it is switched on and online, then try again.");
+    }
+  } catch (problem) { if (rs === mine) { state.textContent = ""; error.textContent = problem.message; } }
+}
+
+function paintFolder({ items, more, points }) {
+  const { d, path, when } = rs;
+  $("rs-when").replaceChildren(el("option", { value: "" }, "Newest backup"), ...points.slice(1).map((p) => el("option", { value: p }, "After the backup of " + pointText(p))));
+  $("rs-when").value = when;
+  $("rs-state").textContent = (items.length ? "" : "This folder is empty. ") + (more ? `Only the first ${items.length.toLocaleString()} are listed. Restore the whole folder to get the others. ` : "")
+    + (when ? "Times are the PC's own. Files added after that backup may be included too." : "");
+  $("rs-list").replaceChildren(...items.map(([name, bytes, changed]) => {
+    const full = path ? path + "/" + name : name, folder = bytes === null, take = el("button", {});
+    askFirst(take, "Restore", full);
+    return el("div", {}, el("span", {}, folder ? el("button", { class: "name", onclick: () => look(d, full, when) }, path || name.length > 1 ? name : name + ":") : name,
+      el("small", { class: "sub" }, folder ? "Folder" : `${size(bytes)}, ${new Date(changed * 1000).toLocaleDateString()}`)), take);
+  }));
+}
+
+/** The second press sends it. */
+function askFirst(button, label, path) {
+  button.textContent = label; button.disabled = false;
+  button.onclick = async () => {
+    if (button.textContent === label) { button.textContent = "Press again to restore"; setTimeout(() => { if (button.textContent === "Press again to restore") button.textContent = label; }, 6000); return; }
+    button.disabled = true;
+    const { d, when } = rs;
+    try { await api(`devices/${d.id}/command`, "POST", { kind: "restore", path, when }); $("restore").close(); openDevice(d.id); refresh(); }
+    catch (error) { fail("restore")(error); button.disabled = false; button.textContent = label; }
+  };
 }
 
 // ---------------------------------------------------------------- codes, settings, signing in
@@ -246,7 +320,7 @@ $("copy-code").onclick = async () => {
 $("open-settings").onclick = async () => {
   try {
     const s = await api("settings");
-    $("webhook").value = ""; $("overdue").value = s.overdue_hours; $("alert-failed").checked = s.alert_failed; $("alert-overdue").checked = s.alert_overdue; $("require-totp").checked = s.require_totp;
+    $("webhook").value = ""; $("overdue").value = s.overdue_hours; $("alert-failed").checked = s.alert_failed; $("alert-overdue").checked = s.alert_overdue; $("alert-early").checked = s.alert_early; $("require-totp").checked = s.require_totp;
     $("webhook-now").textContent = s.webhook_host ? `Now sending to ${s.webhook_host}. Leave empty to keep it.` : "No chat link yet.";
     $("settings").querySelector(".error").textContent = ""; $("settings").showModal();
     const t = await api("tickets"); $("tickets-now").textContent = !t.on ? "Off" : t.error ? "Not working" : "On, to " + t.to;
@@ -254,7 +328,7 @@ $("open-settings").onclick = async () => {
 };
 $("settings-form").onsubmit = async (e) => {
   e.preventDefault();
-  const body = { overdue_hours: Number($("overdue").value), alert_failed: $("alert-failed").checked, alert_overdue: $("alert-overdue").checked, require_totp: $("require-totp").checked, test: e.submitter?.value === "test" };
+  const body = { overdue_hours: Number($("overdue").value), alert_failed: $("alert-failed").checked, alert_overdue: $("alert-overdue").checked, alert_early: $("alert-early").checked, require_totp: $("require-totp").checked, test: e.submitter?.value === "test" };
   if ($("webhook").value.trim()) body.webhook = $("webhook").value;
   try { await api("settings", "PUT", body); $("settings").close(); refresh(); } catch (error) { fail("settings")(error); }
 };
