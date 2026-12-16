@@ -1022,7 +1022,8 @@ class RestoreTest(Job):
     """Really restores a random set of files, checks them and deletes them again.
 
     A file that has not changed since is compared with the original on this PC. For the others the test shows
-    that the backup can still be read. The names of bad files are only written to a log inside the backup.
+    that the backup can still be read. The next backup copies bad files again and keeps the old copy in history,
+    as it does with any changed file. The names of bad files are only written to a log inside the backup.
     """
     doing = "test"
     FILES, EACH, ALL = 200, 200 * 1024 ** 2, 1024 ** 3
@@ -1121,6 +1122,8 @@ class RestoreTest(Job):
                 if not os.path.isdir(self.root):
                     raise BackupError("The destination disappeared. Was the drive unplugged?")
                 self.problem(path, exc)
+                with contextlib.suppress(OSError):     # a new date makes the next backup copy it again
+                    os.utime(path, (info.st_atime, 86400))
             finally:
                 with contextlib.suppress(OSError):
                     os.remove(temp)
@@ -1959,7 +1962,8 @@ class Service:
                                              cancel=self.cancel, log=self.say, progress=self.tick)
                 if job.run():
                     reason = (f"{job.errors:,} of the files or folders tried could not be restored correctly. "
-                              "Their names are in the newest restore-test log inside the backup")
+                              "The next backup copies them again. Their names are in the newest restore-test log "
+                              "inside the backup")
         except Cancelled:
             self.say("The restore test was stopped.")
             return

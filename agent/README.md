@@ -25,6 +25,9 @@ GitHub, not in the dashboard, not on a client's PC. If it is lost, PCs need the 
 
 ## Good to know
 
+- Once a week a random set of files is restored and checked. The names of bad ones are only in `logs` inside the backup.
+- To go back to an earlier version, use **Restore files** in the dashboard, or `restore --when` with the name of a log.
+  Files that were added after that moment come along, because the backup cannot tell them apart.
 - Settings are in `C:\ProgramData\SmartFox Den`, and only administrators can change them. Uninstalling keeps them, and the backups.
 - A local backup folder can only be opened by administrators, because it holds every user's files.
 - Open files are copied from a Windows snapshot, as they were at that moment. For a database that is like a power cut:

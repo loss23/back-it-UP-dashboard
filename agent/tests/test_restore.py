@@ -82,7 +82,7 @@ shutil.rmtree(os.path.join(S, "docs")); backup(); put("docs/a.txt", "the good te
 rotten = os.path.join(root, "latest", M, "docs", "a.txt"); info = os.stat(rotten); open(rotten, "w").write("the bad! text"); os.utime(rotten, ns=(info.st_atime_ns, info.st_mtime_ns))
 j, code = check(); assert code == 1 and j.errors == 1; logs = sorted(n for n in os.listdir(os.path.join(root, "logs")) if n.endswith("-restore-test.log")); assert "a.txt" in open(os.path.join(root, "logs", logs[-1]), encoding="utf-8").read()
 assert not any("restore" in x for x in p.View.points(root))
-shutil.copy2(os.path.join(S, "docs", "a.txt"), rotten); assert check()[1] == 0
+backup(); assert open(rotten).read() == "the good text" and check()[1] == 0          # the next backup repairs it
 
 # the service: tests after a backup once a week, and what the dashboard is told
 p.save_json(p.SETTINGS, {"dest": D, "sources": [S], "keep_days": 30}); v = p.Service(); threading.Thread(target=v.run, daemon=True).start()
