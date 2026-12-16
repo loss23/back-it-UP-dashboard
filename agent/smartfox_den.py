@@ -54,7 +54,7 @@ CHUNK = 4 * 1024 * 1024
 SPARE_BYTES = 500 * 1024 * 1024       # always leave this much free on the destination
 MTIME_SLACK = 2.0                     # FAT/exFAT drives store times in 2-second steps
 APP = "SmartFox Den"
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 COMPANY = "SmartFox Solutions"
 PLACE = "Decatur, Alabama"
 PHONE, EMAIL, SITE = "256-301-9993", "support@smartfox.us", "smartfox.us"
@@ -1850,6 +1850,30 @@ def connected(dest, sign_in=None):
                 network.WNetCancelConnection2W(share, 0, True)
 
 
+def mapped_drive(drive, anyone=False):
+    """Where a person's network drive leads, such as \\\\nas\\share, or None. A window that runs as administrator
+    cannot use that person's drives, but it can look up where they go. anyone: of whoever is signed in."""
+    import winreg
+    places = [(winreg.HKEY_CURRENT_USER, "")]
+    if anyone:
+        people = (winreg.EnumKey(winreg.HKEY_USERS, i) for i in range(winreg.QueryInfoKey(winreg.HKEY_USERS)[0]))
+        places += [(winreg.HKEY_USERS, sid + "\\") for sid in people if re.fullmatch(r"S-1-(5-21|12-1)(-\d+)+", sid)]
+    for hive, start in places:
+        with contextlib.suppress(OSError), winreg.OpenKey(hive, f"{start}Network\\{drive[0]}") as key:
+            return winreg.QueryValueEx(key, "RemotePath")[0].rstrip("\\")
+    return None
+
+
+def why_not_found(dest):
+    """The service's own words for a destination that is not there."""
+    drive = os.path.splitdrive(dest or "")[0]
+    with contextlib.suppress(OSError):
+        if WINDOWS and re.fullmatch(r"[A-Za-z]:", drive) and not os.path.exists(drive + "\\") and mapped_drive(drive, True):
+            return (f"{drive} is a network drive that only belongs to a person's own Windows sign-in, so the backup service "
+                    "cannot see it. On this PC, open SmartFox Den, press Change settings, and enter the sign-in for the NAS.")
+    return None
+
+
 def without_drive_letter(path):
     """Z:\\Backups -> \\\\nas\\share\\Backups. The service cannot see a person's mapped drives."""
     drive, rest = os.path.splitdrive(path)
@@ -1857,9 +1881,10 @@ def without_drive_letter(path):
         return path
     import ctypes
     buffer, size = ctypes.create_unicode_buffer(1024), ctypes.c_ulong(1024)
-    if ctypes.windll.mpr.WNetGetConnectionW(drive, buffer, ctypes.byref(size)):
-        return path
-    return buffer.value + rest
+    where = buffer.value if not ctypes.windll.mpr.WNetGetConnectionW(drive, buffer, ctypes.byref(size)) else None
+    if not where and not os.path.exists(drive + "\\"):
+        where = mapped_drive(drive)
+    return where.rstrip("\\") + rest if share_of(where) else path
 
 
 # ---------------------------------------------------------------- the Windows service
@@ -1925,6 +1950,7 @@ class Service:
             self.say("Stopped. The next backup picks up where this one left off.")
         except Exception as exc:
             reason = str(exc) if isinstance(exc, BackupError) else f"Something went wrong: {exc}"
+            reason = job is None and why_not_found(cfg.get("dest")) or reason
             self.say("FAILED: " + reason)
         if status == "failed" and (job is None or not load_json(LAST_RUN).get("result")):
             with contextlib.suppress(OSError):
@@ -2437,35 +2463,56 @@ class OneWindow:
             self.handle = None
 
 
+# The fox head of the SmartFox Solutions logo, on a 176 grid: its outline and its eye.
+HEAD = (
+    "132.6,170.9 132.1,170.5 128.7,165.8 125.3,159.7 123.8,156.3 122.5,152.6 121.5,148.8 120.1,139.5 "
+    "120.0,135.7 119.7,133.1 120.0,131.1 120.0,127.8 120.5,122.5 121.7,114.4 123.9,103.2 124.4,99.2 "
+    "123.5,96.0 120.7,92.6 118.4,90.4 115.1,87.9 112.1,86.0 110.0,84.2 113.0,83.2 120.0,83.0 126.4,83.3 "
+    "127.6,82.6 124.8,80.0 122.5,78.7 118.2,77.0 112.9,75.8 108.8,75.2 101.1,74.8 97.1,74.8 84.8,75.5 "
+    "76.7,75.4 68.3,74.7 62.5,73.7 56.2,72.3 50.6,70.8 49.2,70.2 47.6,69.8 39.5,66.5 29.3,61.3 28.8,61.7 "
+    "30.7,66.7 33.3,71.5 35.5,74.5 37.7,76.7 39.8,78.0 41.8,78.8 50.0,80.8 64.4,83.2 73.5,85.2 77.1,86.2 "
+    "80.7,87.5 84.6,89.6 86.3,91.5 88.1,94.9 89.4,100.7 89.6,103.0 89.6,113.5 89.2,119.5 88.3,126.3 "
+    "87.9,126.8 87.2,125.5 83.3,109.3 80.5,101.1 80.0,99.9 78.4,97.3 75.8,95.5 72.5,94.2 67.4,93.0 54.2,90.8 "
+    "43.9,88.8 35.7,86.5 30.9,84.6 28.3,83.1 24.5,80.1 21.4,76.3 19.2,72.8 17.7,70.0 15.7,65.6 13.7,60.1 "
+    "11.0,50.1 10.2,46.0 9.5,41.8 9.9,39.8 10.7,39.6 23.1,39.2 71.3,38.8 73.3,38.5 76.2,36.0 79.4,34.2 "
+    "82.3,33.2 87.4,32.1 95.9,31.5 103.2,31.5 106.0,31.2 115.9,31.1 123.3,30.8 134.3,29.6 134.5,28.9 "
+    "134.0,28.4 129.0,26.3 128.7,25.4 134.6,20.8 138.4,17.1 141.9,12.9 144.0,9.7 145.6,6.5 146.4,5.4 "
+    "147.3,5.5 148.3,7.7 149.0,10.6 149.0,15.8 148.0,21.2 147.7,23.8 149.5,22.8 150.6,21.9 151.7,20.9 "
+    "154.5,17.7 159.0,11.3 162.8,4.5 163.7,5.3 165.3,11.2 166.0,16.7 166.3,20.9 166.4,29.7 166.0,38.2 "
+    "164.9,46.8 162.9,55.1 162.7,58.4 163.0,63.6 163.8,70.0 166.1,82.9 166.4,85.4 166.4,93.5 165.2,101.6 "
+    "164.3,105.8 161.5,114.8 159.8,118.9 158.4,121.5 156.2,124.8 150.3,132.5 146.4,137.0 144.5,138.6 "
+    "144.9,136.0 148.0,127.7 148.5,125.5 147.7,125.5 145.7,128.1 143.2,131.9 140.8,136.0 137.5,142.4 "
+    "136.5,144.6 135.2,148.3 134.4,151.2 133.6,155.4 133.0,162.5 133.7,170.6 133.5,171.1 133.1,171.2 ")
+EYE = (
+    "106.4,58.5 108.5,54.2 109.5,52.6 113.8,51.3 121.5,49.6 121.7,48.6 118.1,48.2 106.8,47.6 100.4,47.6 "
+    "100.1,48.6 103.4,54.9 105.5,58.4 ")
+
+
 def icon_image(size):
-    """The app icon: a fox with an "up" arrow for its blaze. Needs Pillow, which comes with pystray.
+    """The app icon: the fox of the company logo. Needs Pillow, which comes with pystray.
 
     Small sizes are the fox alone, so it stays readable in the tray and the taskbar.
     """
     from PIL import Image, ImageDraw
     n, tile = 1024, size >= 48
     image = Image.new("RGBA", (n, n))
-    pen = ImageDraw.Draw(image)
-    grow, cx, cy = (1.42, 512, 540) if tile else (2.0, 512, 512)
     if tile:
-        pen.rounded_rectangle((24, 24, 1000, 1000), 220, fill="#101d36")
-        for x, y, r in ((170, 300, 9), (512, 150, 12), (860, 330, 9), (200, 800, 12), (810, 840, 10),
-                        (330, 130, 6), (720, 190, 7), (130, 560, 6), (900, 610, 7)):
-            pen.ellipse((x - r, y - r, x + r, y + r), fill="#cfe0ff")
-
-    def part(colour, *points, mirror=False):
-        """Points are on a 512 grid centred on the fox."""
-        for flip in ((1, -1) if mirror else (1,)):
-            pen.polygon([(cx + flip * (x - 256) * grow, cy + (y - 262) * grow) for x, y in points],
-                        fill=colour)
-
-    part("#f47a2a", (78, 44), (190, 150), (322, 150), (434, 44), (452, 270), (256, 480), (60, 270))
-    part("#d9591a", (256, 150), (322, 150), (434, 44), (452, 270), (256, 480))       # shaded side
-    part("#3a1a14", (104, 96), (166, 156), (98, 206), mirror=True)                    # ears
-    part("#fff4e8", (60, 270), (176, 318), (256, 480), mirror=True)                   # cheeks
-    part("#fff4e8", (256, 172), (322, 256), (282, 256), (282, 350), (230, 350), (230, 256), (190, 256))
-    part("#1a1420", (124, 244), (186, 278), (148, 288), mirror=True)                  # eyes
-    part("#1a1420", (222, 436), (290, 436), (256, 482))                               # nose
+        ImageDraw.Draw(image).rounded_rectangle((24, 24, 1000, 1000), 220, fill="#101d36")
+    grow = n / 176 * (0.76 if tile else 1.02)
+    shape, colours = Image.new("L", (n, n)), ['#ff860b', '#fe8a14', '#fe982d', '#fea537', '#feac2d', '#ffb115']
+    for points, fill in ((HEAD, 255), (EYE, 0)):
+        points = [tuple(map(float, p.split(","))) for p in points.split()]
+        ImageDraw.Draw(shape).polygon([(n / 2 + (x - 88) * grow, n / 2 + (y - 88) * grow) for x, y in points], fill=fill)
+    # From deep orange at the neck to gold at the ears, at the slight tilt of the original.
+    (ax, ay), (bx, by) = (56.4, 189.8), (16.9, 38.1)
+    paint, pen, long = Image.new("RGB", (n, n)), None, (bx - ax) ** 2 + (by - ay) ** 2
+    pen = ImageDraw.Draw(paint)
+    for y in range(0, n, 4):
+        for x in range(0, n, 32):
+            gx, gy = (x + 16 - n / 2) / grow + 88, (y + 2 - n / 2) / grow + 88
+            at = min(4.999, max(0, 5 * ((gx - ax) * (bx - ax) + (gy - ay) * (by - ay)) / long))
+            pen.rectangle((x, y, x + 31, y + 3), fill=blend(colours[int(at)], colours[int(at) + 1], at % 1))
+    image.paste(paint, (0, 0), shape)
     return image.resize((size, size), Image.LANCZOS)
 
 
@@ -2757,9 +2804,10 @@ class Flight:
         c.create_text(self.middle, self.px(144), text=self.sub, fill=DIM, font=self.fonts[1], tags="sub")
         self.ship()
 
-    # A fox among the stars: ears, cheeks, chin, brow and nose.
-    FOX = [(-30, -34), (-11, -15), (11, -15), (30, -34), (27, 2), (0, 31), (-27, 2), (0, 8)]
-    FOX_LINES = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 0), (6, 7), (7, 4), (7, 5)]
+    # The fox of the logo among the stars: nose, brow, ears, back, neck, throat, chin and jaw, and the eye.
+    FOX = [(-33, -20), (-6, -21), (25, -35), (25, -27), (32, -35), (33, 0),
+           (24, 21), (19, 35), (15, 5), (0, 16), (-26, -3), (7, -14)]
+    FOX_LINES = [(i, (i + 1) % 11) for i in range(11)]
 
     def fox(self):
         x, y = self.ends()[1][0] - self.px(92), self.px(128)
@@ -3111,7 +3159,9 @@ def gui(hidden=False):
     box.columnconfigure(1, weight=1)
     box.rowconfigure(8, weight=1)
 
-    dest = tk.StringVar(value=saved.get("dest", ""))
+    old_dest = saved.get("dest", "")
+    new_dest = without_drive_letter(old_dest) if INSTALLED and not locked else old_dest
+    dest = tk.StringVar(value=new_dest)
     exclude = tk.StringVar(value="; ".join(saved.get("exclude", [])))
     keep = tk.StringVar(value=str(saved.get("keep_days", 30)))
     verify = tk.BooleanVar(value=saved.get("verify", False))
@@ -3130,7 +3180,7 @@ def gui(hidden=False):
     share_row = ttk.Frame(where)
     known = load_share() if INSTALLED and not locked else ("", "")
     share_user, share_password = tk.StringVar(value=known[0]), tk.StringVar(value=known[1])
-    ttk.Label(share_row, text="Share sign-in", style="Dim.TLabel").pack(side="left", padx=(0, 8))
+    ttk.Label(share_row, text="NAS user name", style="Dim.TLabel").pack(side="left", padx=(0, 8))
     ttk.Entry(share_row, textvariable=share_user, width=20).pack(side="left", fill="x", expand=True)
     ttk.Label(share_row, text="Password", style="Dim.TLabel").pack(side="left", padx=8)
     ttk.Entry(share_row, textvariable=share_password, width=16, show="\u2022").pack(side="left")
@@ -3232,6 +3282,10 @@ def gui(hidden=False):
         out.see("end")
         out.configure(state="disabled")
 
+    if new_dest != old_dest:
+        write(f"Note: {old_dest[:2]} is a network drive that the backup service cannot see, so its real address is used now. "
+              "Enter the user name and password of the NAS, then press Back up now.")
+
     def collect():
         sources = [p for p, var in ticks.items() if var.get()]
         if not sources:
@@ -3299,6 +3353,11 @@ def gui(hidden=False):
             cfg["dest"] = without_drive_letter(cfg["dest"])
             dest.set(cfg["dest"])
             sign_in = share_user.get().strip(), share_password.get()
+            if "@" in (share_of(cfg["dest"]) or ""):
+                raise BackupError("That is a web folder, such as SharePoint. Backups need a NAS, a shared folder or a drive.")
+            if share_of(cfg["dest"]) and not sign_in[0]:
+                raise BackupError("Enter the user name and password for the NAS. Backups also run when nobody is signed "
+                                  "in to Windows, so they cannot use your own connection to it.")
             with connected(cfg["dest"], sign_in):
                 Backup(**engine_args(cfg))
             if share_of(cfg["dest"]):

@@ -9,7 +9,7 @@ info = VSVersionInfo(ffi=FixedFileInfo(filevers=numbers, prodvers=numbers), kids
         "CompanyName": "SmartFox Solutions", "ProductName": "SmartFox Den", "FileDescription": "SmartFox Den",
         "FileVersion": version, "ProductVersion": version, "OriginalFilename": "SmartFox Den.exe"}.items()])]),
     VarFileInfo([VarStruct("Translation", [1033, 1200])])])
-a = Analysis(["smartfox_den.py"], hiddenimports=["pystray._win32"],
+a = Analysis(["smartfox_den.py"], datas=[("logo.png", ".")], hiddenimports=["pystray._win32"],
              excludes=["numpy", "setuptools", "unittest", "pydoc", "PIL.ImageTk"])
 exe = EXE(PYZ(a.pure), a.scripts, exclude_binaries=True, name="SmartFox Den", console=False, version=info,
           icon="icon.ico", upx=False)

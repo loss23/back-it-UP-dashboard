@@ -137,6 +137,13 @@ p.save_json(os.path.join(DATA, "settings.json"), {"dest": f"\\\\{host}\\dentest"
 subprocess.run(["net", "user", "den-nas", "Changed-Pass-1!"], check=True, capture_output=True); p.powershell("Get-SmbSession | Close-SmbSession -Force"); time.sleep(20); j = backup("failed"); print("   ", j["reason"]); assert "sign in" in j["reason"]
 p.save_json(os.path.join(DATA, "settings.json"), {"dest": T + "\\backup", "sources": [T + "\\docs"], "keep_days": 30})
 
+step("a drive letter that belongs to a person's sign-in")
+import winreg
+with winreg.CreateKey(winreg.HKEY_CURRENT_USER, "Network\\Q") as k: winreg.SetValueEx(k, "RemotePath", 0, winreg.REG_SZ, f"\\\\{host}\\dentest")
+assert p.without_drive_letter("Q:\\backup_test") == f"\\\\{host}\\dentest\\backup_test" and p.without_drive_letter("R:\\x") == "R:\\x" and p.without_drive_letter("C:\\x") == "C:\\x"
+p.save_json(os.path.join(DATA, "settings.json"), {"dest": "Q:\\backup_test", "sources": [T + "\\docs"], "keep_days": 30}); j = backup("failed"); print("   ", j["reason"]); assert "network drive" in j["reason"] and "Change settings" in j["reason"]
+winreg.DeleteKey(winreg.HKEY_CURRENT_USER, "Network\\Q"); p.save_json(os.path.join(DATA, "settings.json"), {"dest": T + "\\backup", "sources": [T + "\\docs"], "keep_days": 30})
+
 step("update with a wrong signature"); assert command("update", version="1.4.1")["ok"]; e = wait("a refusal", lambda: "not signed" in seen["info"]["update_error"]); assert seen["version"] == "1.3.0"
 step("the window, and an update while it is open")
 subprocess.Popen([PROG + "\\1.3.0\\SmartFox Den.exe"]); time.sleep(9)
