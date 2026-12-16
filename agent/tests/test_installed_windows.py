@@ -138,9 +138,10 @@ subprocess.run(["net", "user", "den-nas", "Changed-Pass-1!"], check=True, captur
 p.save_json(os.path.join(DATA, "settings.json"), {"dest": T + "\\backup", "sources": [T + "\\docs"], "keep_days": 30})
 
 step("everything in one encrypted file, on the share")
-subprocess.run(["net", "user", "den-nas", "Nas-Pass-7712!"], check=True, capture_output=True); one = f"import sys; sys.path.insert(0, {os.path.dirname(p.__file__)!r}); import smartfox_den as p; "
+one = f"import sys; sys.path.insert(0, {os.path.dirname(p.__file__)!r}); import smartfox_den as p; "
 inside = lambda code: subprocess.run([sys.executable, "-c", one + code], env={**os.environ, "DEN_TEST_DATA": DATA}, check=True)
-p.save_json(os.path.join(DATA, "settings.json"), {"dest": f"\\\\{host}\\dentest", "sources": [T + "\\docs"], "keep_days": 30, "single": True}); j = backup("failed"); assert "password" in j["reason"], j
+inside(f"p.save_share({host + chr(92) + 'den-nas'!r}, 'Changed-Pass-1!')")       # corrected after the failure above
+p.save_json(os.path.join(DATA, "settings.json"), {"dest": f"\\\\{host}\\dentest", "sources": [T + "\\docs"], "keep_days": 30, "single": True}); j = backup("failed"); assert "no password yet" in j["reason"], j
 inside(f"p.lock_for(p.den_path({T + chr(92) + 'nas'!r}), lambda q: 'correct horse battery')"); j = backup(); den = f"{T}\\nas\\{host}.den"; print("   ", j["copied"], os.path.getsize(den)); assert j["copied"] == 301 and os.path.getsize(den) < 5_000_000
 assert seen["info"]["single"] and seen["info"]["file"] == os.path.getsize(den); first = command("browse", path="")["data"]["points"][0]
 open(T + "\\docs\\report9.docx", "w").write("changed!!"); time.sleep(1.1); assert backup()["copied"] == 1; d = command("browse", path="C/DenTest/docs")["data"]; assert len(d["items"]) == 301 and d["points"][1] == first
