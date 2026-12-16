@@ -3,7 +3,7 @@ import datetime as dt, json, os, random, shutil, stat, sys, tempfile, threading,
 T = tempfile.mkdtemp(); os.environ["HOME"] = os.environ["USERPROFILE"] = T; os.environ["DEN_TEST_DATA"] = os.path.join(T, "data")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import smartfox_den as p
-p.ALWAYS_SKIP = []; p.NOT_PERSONAL = __import__("re").compile("^$")
+p.ALWAYS_SKIP = []; p.Snapshots.possible = staticmethod(lambda: False); p.NOT_PERSONAL = __import__("re").compile("^$")
 S, D = os.path.join(T, "src"), os.path.join(T, "dst"); os.mkdir(S); os.mkdir(D)
 def put(path, text):
     path = os.path.join(S, *path.split("/")); os.makedirs(os.path.dirname(path), exist_ok=True); open(path, "w", encoding="utf-8").write(text)

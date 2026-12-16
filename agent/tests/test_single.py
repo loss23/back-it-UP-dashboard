@@ -2,13 +2,13 @@
 import datetime as dt, json, os, random, re, shutil, signal, subprocess, sys, tempfile, threading, time
 if len(sys.argv) > 1:                  # a backup that gets killed
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); import smartfox_den as p
-    p.ALWAYS_SKIP = []; p.FileBackup.SAVE_EVERY = .3; add = p.den_file.Writer.add
+    p.ALWAYS_SKIP = []; p.Snapshots.possible = staticmethod(lambda: False); p.FileBackup.SAVE_EVERY = .3; add = p.den_file.Writer.add
     def slow(*a, **k): time.sleep(.002); return add(*a, **k)
     p.den_file.Writer.add = slow; p.backup_job(p.load_json(p.SETTINGS), log=lambda t: print(t, flush=True)).run(); sys.exit()
 T = tempfile.mkdtemp(); os.environ["HOME"] = os.environ["USERPROFILE"] = T; os.environ["DEN_TEST_DATA"] = os.path.join(T, "data")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import smartfox_den as p
-d = p.den_file; p.ALWAYS_SKIP = []; p.NOT_PERSONAL = re.compile("^$"); p.SPARE_BYTES = 0
+d = p.den_file; p.ALWAYS_SKIP = []; p.Snapshots.possible = staticmethod(lambda: False); p.NOT_PERSONAL = re.compile("^$"); p.SPARE_BYTES = 0
 S, D = os.path.join(T, "src"), os.path.join(T, "nas"); os.mkdir(S); os.mkdir(D); PW = "long enough password"; asked = []
 def ask(q): asked.append(q); return PW
 def put(path, text): path = os.path.join(S, *path.split("/")); os.makedirs(os.path.dirname(path), exist_ok=True); open(path, "w", encoding="utf-8").write(text)
