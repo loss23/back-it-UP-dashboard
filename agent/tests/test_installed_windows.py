@@ -6,6 +6,10 @@ broken 1.5.0, signed with a throwaway key, plus 1.4.1 signed with a wrong one.
 import ctypes, http.server, json, os, re, shutil, subprocess, sys, threading, time, uuid
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import smartfox_den as p
+import traceback
+os.environ.pop("PSModulePath", None)                   # the runner's PowerShell 7 paths confuse Windows PowerShell
+def stop(*why): traceback.print_exception(*why); sys.stdout.flush(); sys.stderr.flush(); os._exit(1)
+sys.excepthook = stop
 BUILDS = os.environ["DEN_BUILDS"]; T = "C:\\DenTest"; DATA = os.path.join(os.environ["ProgramData"], "SmartFox Den"); PROG = os.path.join(os.environ["ProgramFiles"], "SmartFox Den")
 TOKEN, queue, jobs, results, seen = "tok-" + uuid.uuid4().hex, [], [], {}, {}
 
@@ -39,7 +43,7 @@ def wait(what, test, n=100):
     print("status:", json.dumps(read("status.json"), indent=1)[:3000], "\nseen:", {k: v for k, v in seen.items() if k != "jobs"}, "\njobs:", jobs, "\nresults:", results)
     for f in ("install-error.txt", "private\\service-error.log"):
         f = os.path.join(DATA, f); print(f, open(f).read() if os.path.exists(f) else "-")
-    raise SystemExit("gave up waiting: " + what)
+    print("gave up waiting: " + what, flush=True); os._exit(1)
 def command(kind, **args):
     c = {"id": str(uuid.uuid4()), "kind": kind, "args": args}; queue.append(c); r = wait("answer to " + kind, lambda: results.get(c["id"])); print("   ", kind, "->", r["ok"], r["message"]); return r
 def setup(version): return subprocess.run([os.path.join(BUILDS, "v" + version, f"SmartFox-Den-Setup-{version}.exe"), "/S"]).returncode
@@ -125,4 +129,4 @@ step("restart after a crash is arranged, and stopping is quick"); assert "RESTAR
 wait("cleaning of 1.3.0", lambda: not os.path.exists(PROG + "\\1.3.0"), 30)
 
 step("uninstall"); subprocess.run([PROG + "\\uninstall.exe", "/S"], check=True); wait("the program to go", lambda: not os.path.exists(PROG) and p.SERVICE not in sc("query", p.SERVICE).split("FAILED")[0], 60)
-assert os.path.isdir(L) and os.path.exists(os.path.join(DATA, "settings.json")); print("INSTALLED OK")
+assert os.path.isdir(L) and os.path.exists(os.path.join(DATA, "settings.json")); print("INSTALLED OK", flush=True); os._exit(0)
